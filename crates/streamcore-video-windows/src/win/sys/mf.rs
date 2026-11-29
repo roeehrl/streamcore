@@ -10,17 +10,15 @@
 
 use super::com::now_ns;
 use super::d3d::{FrameCopy, FrameReadbacks, Gpu, u64_to_luid};
-use crate::model::{CodecSetting, EncoderInfo, EncoderSetup};
-use crate::software::{self, EncoderChoice};
+use crate::model::{CodecSetting, EncoderInfo, EncoderSetup, RateChange};
+use crate::software::{self, AfterHardware, EncoderChoice, HardwareFailure, HardwareSkip};
 use std::cell::Cell;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use windows::Win32::Foundation::{E_FAIL, E_UNEXPECTED, VARIANT_BOOL, VARIANT_TRUE};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{E_FAIL, E_NOINTERFACE, E_UNEXPECTED, VARIANT_BOOL, VARIANT_TRUE};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
-use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0_0, VT_BOOL, VT_UI4, VariantClear};
@@ -39,20 +37,63 @@ fn attr_string(attrs: &IMFAttributes, key: &GUID) -> Option<String> {
     }
 }
 
-/// `D3DDDIERR_DEVICEREMOVED`, which some drivers' MFTs return as is.
-const D3DDDIERR_DEVICEREMOVED: HRESULT = HRESULT(0x8876_0870_u32 as i32);
-
-/// Whether an MFT call failed because the GPU device was removed, reset or hung: the session is
-/// gone and the stream rebuilds the encoder (`MediaError::DeviceLost`).
+/// Whether an MFT call failed because the GPU device was removed, reset or hung (`DXGI_ERROR_*`,
+/// or `D3DDDIERR_DEVICEREMOVED`, which some drivers' MFTs return as is): the session is gone and
+/// the stream rebuilds the encoder (`MediaError::DeviceLost`). The codes are
+/// `software::classify_hardware_error`'s, so a session and a create agree on them.
 pub fn is_device_lost(code: HRESULT) -> bool {
-    [
+    software::classify_hardware_error(code.0 as u32) == HardwareFailure::DeviceLost
+}
+
+// The portable tables in `software` against the names Windows gives the codes.
+const _: () = {
+    use windows::Win32::Foundation::{
+        CLASS_E_CLASSNOTAVAILABLE, E_INVALIDARG, E_NOTIMPL, REGDB_E_CLASSNOTREG,
+    };
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+        DXGI_ERROR_UNSUPPORTED,
+    };
+    let not_available = [
+        E_NOTIMPL,
+        E_NOINTERFACE,
+        E_INVALIDARG,
+        CLASS_E_CLASSNOTAVAILABLE,
+        REGDB_E_CLASSNOTREG,
+        DXGI_ERROR_UNSUPPORTED,
+        MF_E_INVALIDMEDIATYPE,
+        MF_E_NO_MORE_TYPES,
+        MF_E_UNSUPPORTED_SERVICE,
+        MF_E_INVALIDTYPE,
+        MF_E_NOT_FOUND,
+        MF_E_NOT_AVAILABLE,
+        MF_E_ATTRIBUTENOTFOUND,
+        MF_E_UNSUPPORTED_FORMAT,
+        MF_E_TOPO_CODEC_NOT_FOUND,
+        MF_E_TRANSFORM_TYPE_NOT_SET,
+        MF_E_UNSUPPORTED_D3D_TYPE,
+    ];
+    let mut i = 0;
+    while i < not_available.len() {
+        assert!(software::is_not_available_code(not_available[i].0 as u32));
+        i += 1;
+    }
+    let lost = [
+        DXGI_ERROR_DEVICE_HUNG,
         DXGI_ERROR_DEVICE_REMOVED,
         DXGI_ERROR_DEVICE_RESET,
-        DXGI_ERROR_DEVICE_HUNG,
-        D3DDDIERR_DEVICEREMOVED,
-    ]
-    .contains(&code)
-}
+    ];
+    let mut i = 0;
+    while i < lost.len() {
+        assert!(software::is_device_lost_code(lost[i].0 as u32));
+        i += 1;
+    }
+    // A failure that may pass, and the session limit's usual answers, are not "cannot".
+    assert!(!software::is_not_available_code(E_FAIL.0 as u32));
+    assert!(!software::is_not_available_code(
+        MF_E_HW_MFT_FAILED_START_STREAMING.0 as u32
+    ));
+};
 
 /// `ProcessInput` refused the input because the MFT is not accepting one (no `NeedInput`
 /// credit, as the MFT sees it): the credit the caller took was not real.
@@ -109,6 +150,8 @@ enum Source {
 pub struct Candidate {
     pub info: EncoderInfo,
     source: Source,
+    /// The MFT's class id, where known.
+    clsid: Option<GUID>,
 }
 
 /// The hardware H.264 encoders for the adapter `luid`: what `MFTEnum2` returns, or, when it
@@ -131,14 +174,20 @@ pub fn hardware_h264(luid: u64, vendor_id: u32) -> Result<Vec<Candidate>> {
 /// `CLSID_CMSH264EncoderMFT`: Microsoft's software H.264 encoder MFT, part of Windows.
 const CLSID_MS_H264_ENCODER: GUID = GUID::from_u128(0x6ca50344_051a_4ded_9779_a43305165e35);
 
-/// The software H.264 encoders: the synchronous ones Media Foundation lists for NV12 input or,
-/// when it lists none, Microsoft's own, created from its class id.
+/// The software H.264 encoder: Microsoft's, and no other. It is taken from what Media
+/// Foundation lists for NV12 input (by its class id; any other synchronous H.264 MFT a
+/// computer has registered is never used) or, when it is not listed, created from that class id.
 pub fn software_h264() -> Vec<Candidate> {
-    let listed = enumerate_h264(false, None).unwrap_or_default();
+    let listed: Vec<Candidate> = enumerate_h264(false, None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| c.clsid == Some(CLSID_MS_H264_ENCODER))
+        .collect();
     if !listed.is_empty() {
         return listed;
     }
     vec![Candidate {
+        clsid: Some(CLSID_MS_H264_ENCODER),
         info: EncoderInfo {
             name: "H264 Encoder MFT".into(),
             codec: "h264".into(),
@@ -150,9 +199,11 @@ pub fn software_h264() -> Vec<Candidate> {
     }]
 }
 
-/// The H.264 encoders for a stream on the adapter `luid`, in the order they are tried, the first
-/// that configures being used (`software::order`): the adapter's hardware encoders, then the
-/// software encoder. A hardware enumeration that fails counts as no hardware encoder.
+/// The H.264 encoders for a stream on the adapter `luid`, in the order `create_h264` tries them
+/// (`software::order`): the adapter's hardware encoders, then the software encoder. For a
+/// listing (`EncoderFactory::probe`); a hardware enumeration that fails lists no hardware
+/// encoder here, while `create_h264` decides from its error whether the software encoder may
+/// be used.
 pub fn h264_candidates(luid: u64, vendor_id: u32) -> Vec<Candidate> {
     let choice = encoder_choice();
     let hardware = if choice.tries_hardware() {
@@ -166,6 +217,118 @@ pub fn h264_candidates(luid: u64, vendor_id: u32) -> Vec<Candidate> {
         Vec::new()
     };
     software::order(hardware, software, choice)
+}
+
+/// What `create_h264` did.
+pub struct Created {
+    /// The encoder, or the error to report when none was created.
+    pub encoder: Result<Encoder>,
+    /// Every attempt that failed on the way, in order.
+    pub errors: Vec<String>,
+    /// The device was lost while a hardware encoder was created: nothing else was tried.
+    pub device_lost: bool,
+}
+
+/// Creates the H.264 encoder for a stream on `gpu`'s adapter: the first hardware encoder that
+/// configures, else the software encoder, which is used only for a stated reason
+/// (`EncoderSetup::hardware_skipped`, decided by `software::after_hardware`):
+///
+/// - no hardware encoder is listed or registered for the adapter, or every one of them
+///   answered that it cannot do this stream: the software encoder, at once;
+/// - a hardware encoder that exists failed to start (a driver error, a session limit while an
+///   earlier session is still closing): `before_retry` runs, which should wait for sessions
+///   that are closing, and the hardware encoders are tried once more. Only if that fails too
+///   is the software encoder used, marked `Failed`, so the stream has a picture meanwhile;
+/// - the device was lost: an error, and no encoder.
+pub fn create_h264(gpu: &Gpu, p: &Params, before_retry: &dyn Fn()) -> Created {
+    let choice = encoder_choice();
+    let mut errors = Vec::new();
+    let mut last: Option<Error> = None;
+    let mut skip = HardwareSkip::Forced;
+    if choice.tries_hardware() {
+        let mut retried = false;
+        loop {
+            let mut codes = Vec::new();
+            let injected = injected_hardware_failure();
+            match hardware_h264(gpu.luid, gpu.vendor_id()) {
+                Ok(candidates) => {
+                    for candidate in &candidates {
+                        let created = match injected {
+                            Some(code) => Err(Error::new(
+                                HRESULT(code as i32),
+                                "failure injected for a test (--fail-hardware)",
+                            )),
+                            None => Encoder::create(candidate, gpu, p),
+                        };
+                        match created {
+                            Ok(encoder) => {
+                                return Created {
+                                    encoder: Ok(encoder),
+                                    errors,
+                                    device_lost: false,
+                                };
+                            }
+                            Err(e) => {
+                                errors.push(format!("create {}: {e}", candidate.info.name));
+                                codes.push(e.code().0 as u32);
+                                last = Some(e);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    errors.push(format!("enumerate hardware encoders: {e}"));
+                    codes.push(e.code().0 as u32);
+                    last = Some(e);
+                }
+            }
+            match software::after_hardware(&codes, retried) {
+                AfterHardware::Software(reason) => {
+                    skip = reason;
+                    break;
+                }
+                AfterHardware::RetryHardware => {
+                    errors.push("a hardware encoder failed to start: trying once more".into());
+                    before_retry();
+                    retried = true;
+                }
+                AfterHardware::DeviceLost => {
+                    return Created {
+                        encoder: Err(last.unwrap_or_else(|| Error::from(E_FAIL))),
+                        errors,
+                        device_lost: true,
+                    };
+                }
+            }
+        }
+    }
+    if choice.tries_software() {
+        for candidate in &software_h264() {
+            match Encoder::create(candidate, gpu, p) {
+                Ok(mut encoder) => {
+                    encoder.setup.hardware_skipped = Some(skip);
+                    encoder
+                        .setup
+                        .notes
+                        .push(format!("no hardware encoder: {}", skip.reason()));
+                    return Created {
+                        encoder: Ok(encoder),
+                        errors,
+                        device_lost: false,
+                    };
+                }
+                Err(e) => {
+                    errors.push(format!("create {}: {e}", candidate.info.name));
+                    last = Some(e);
+                }
+            }
+        }
+    }
+    Created {
+        encoder: Err(last.unwrap_or_else(|| Error::new(E_FAIL, "no H.264 encoder MFT"))),
+        errors,
+        device_lost: false,
+    }
 }
 
 static ENCODER_CHOICE: AtomicU8 = AtomicU8::new(0);
@@ -187,6 +350,49 @@ fn encoder_choice() -> EncoderChoice {
         2 => EncoderChoice::Software,
         _ => EncoderChoice::Auto,
     }
+}
+
+/// `--fail-hardware`: the `HRESULT` every hardware create of a round fails with (0: none), and
+/// how many more rounds fail (`u32::MAX`: every one).
+static FAIL_HARDWARE_CODE: AtomicU32 = AtomicU32::new(0);
+static FAIL_HARDWARE_ROUNDS: AtomicU32 = AtomicU32::new(0);
+
+/// Test hook (the bench's `--fail-hardware`): in the next `rounds` rounds of `create_h264`
+/// (`None`: all of them), every hardware encoder fails to create with `code` instead of being
+/// created, so the classification, the retry and the software stopgap can be exercised on a
+/// computer whose hardware encoder works. A first create that retries uses two rounds.
+pub fn fail_hardware(code: u32, rounds: Option<u32>) {
+    FAIL_HARDWARE_ROUNDS.store(rounds.unwrap_or(u32::MAX), Ordering::Relaxed);
+    FAIL_HARDWARE_CODE.store(code, Ordering::Relaxed);
+}
+
+/// The failure injected into this round, if any (one round used up).
+fn injected_hardware_failure() -> Option<u32> {
+    let code = FAIL_HARDWARE_CODE.load(Ordering::Relaxed);
+    if code == 0 {
+        return None;
+    }
+    FAIL_HARDWARE_ROUNDS
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| match left {
+            0 => None,
+            u32::MAX => Some(u32::MAX),
+            n => Some(n - 1),
+        })
+        .ok()
+        .map(|_| code)
+}
+
+static NO_LOW_LATENCY: AtomicBool = AtomicBool::new(false);
+
+/// Test hook (the bench's `--low-latency off`): sessions are created without asking for
+/// low-latency mode (neither `MF_LOW_LATENCY` nor `AVLowLatencyMode`), so an encoder that holds
+/// frames back, and the software encoder's drain for it, can be exercised.
+pub fn ask_low_latency(on: bool) {
+    NO_LOW_LATENCY.store(!on, Ordering::Relaxed);
+}
+
+fn ask_low_latency_now() -> bool {
+    !NO_LOW_LATENCY.load(Ordering::Relaxed)
 }
 
 static FORCE_DIRECT: AtomicBool = AtomicBool::new(false);
@@ -301,6 +507,7 @@ fn registered_hardware_h264(vendor_id: u32) -> Vec<Candidate> {
                 direct: true,
             },
             source: Source::Direct(guid),
+            clsid: Some(guid),
         });
         typed_flags.push(typed);
     }
@@ -371,9 +578,11 @@ pub fn enumerate_h264(hardware: bool, luid: Option<u64>) -> Result<Vec<Candidate
                     },
                     Err(_) => EncoderInfo::default(),
                 };
+                let clsid = activate.GetGUID(&MFT_TRANSFORM_CLSID_Attribute).ok();
                 out.push(Candidate {
                     info,
                     source: Source::Activate(activate),
+                    clsid,
                 });
             }
         }
@@ -463,13 +672,20 @@ pub struct Sample(SampleKind);
 enum SampleKind {
     Surface(IMFSample),
     /// Taken, once, by `process_input`.
-    Readback(Mutex<Option<SyncInput>>),
+    Readback(Mutex<Option<PendingFrame>>),
 }
 
 // SAFETY: samples and DXGI surface buffers from MFCreateSample/MFCreateDXGISurfaceBuffer are
 // free-threaded Media Foundation objects; a held input is created on the executor and handed,
 // once, to the event thread that feeds it. A readback input holds Direct3D objects only.
 unsafe impl Send for Sample {}
+
+/// A converted frame offered to a synchronous MFT, not yet copied: the book may still refuse it.
+struct PendingFrame {
+    texture: ID3D11Texture2D,
+    time_100ns: i64,
+    duration_100ns: i64,
+}
 
 /// A frame for a synchronous MFT, queued for its pump thread.
 struct SyncInput {
@@ -488,6 +704,8 @@ enum Cmd {
     Bitrate(u32),
     /// Discard what is pending, then answer.
     Flush(mpsc::Sender<()>),
+    /// Bring out every frame the MFT holds back.
+    Drain,
 }
 
 /// How long `flush` waits for a synchronous MFT's pump thread (the caller bounds it further).
@@ -530,6 +748,16 @@ pub struct Encoder {
     closing: Arc<AtomicBool>,
     /// `Some` for a synchronous MFT.
     sync: Option<SyncSide>,
+    /// The mean bitrate last asked for.
+    mean: AtomicU32,
+    /// The session's first mean and peak bitrate, when it has a peak
+    /// (`AVEncCommonMaxBitRate`): the peak keeps that multiple of the mean (`set_bitrate`).
+    peak: Option<(u32, u32)>,
+    /// An asynchronous MFT's last bitrate change, as read back.
+    last_rate: Mutex<Option<RateChange>>,
+    /// A stopgap software session ends itself this long after its pump starts
+    /// (`retry_hardware_after`).
+    hardware_retry: Option<Duration>,
     // Kept alive for the encoder's lifetime (an asynchronous MFT's device manager).
     _manager: Option<IMFDXGIDeviceManager>,
 }
@@ -604,9 +832,9 @@ impl Encoder {
                 ));
             }
             if candidate.info.direct {
-                setup.notes.push(
-                    "created from its class id: Media Foundation listed no software encoder".into(),
-                );
+                setup
+                    .notes
+                    .push("created from its class id: Media Foundation did not list it".into());
             }
         } else if candidate.info.direct {
             setup.notes.push(
@@ -631,9 +859,11 @@ impl Encoder {
             (false, true) => Some(
                 transform
                     .cast()
-                    .map_err(|_| Error::new(E_FAIL, "not an asynchronous MFT"))?,
+                    .map_err(|_| Error::new(E_NOINTERFACE, "not an asynchronous MFT"))?,
             ),
-            (false, false) => return Err(Error::new(E_FAIL, "not an asynchronous MFT")),
+            // `E_NOINTERFACE`, like `MF_E_INVALIDMEDIATYPE` below: this encoder cannot be used,
+            // which is not a failure that passes (`software::classify_hardware_error`).
+            (false, false) => return Err(Error::new(E_NOINTERFACE, "not an asynchronous MFT")),
             (true, false) => None,
             (true, true) => {
                 return Err(Error::new(
@@ -647,9 +877,11 @@ impl Encoder {
                 // SAFETY: as above; unlocking is required before using an async MFT.
                 unsafe { attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)? };
             }
-            // SAFETY: as above.
-            if let Err(e) = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) } {
-                setup.notes.push(format!("MF_LOW_LATENCY attribute: {e}"));
+            if ask_low_latency_now() {
+                // SAFETY: as above.
+                if let Err(e) = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) } {
+                    setup.notes.push(format!("MF_LOW_LATENCY attribute: {e}"));
+                }
             }
             // SAFETY: as above.
             setup.d3d11_aware = unsafe { attrs.GetUINT32(&MF_SA_D3D11_AWARE) }.unwrap_or(0) == 1;
@@ -736,6 +968,12 @@ impl Encoder {
                 ),
             ]);
         }
+        if !ask_low_latency_now() {
+            wanted.retain(|(name, _, _)| *name != "AVLowLatencyMode");
+            setup
+                .notes
+                .push("low-latency mode not asked for (--low-latency off)".into());
+        }
         if let Some(max) = p.max_bitrate {
             wanted.push((
                 "AVEncCommonMaxBitRate",
@@ -813,7 +1051,10 @@ impl Encoder {
             break;
         }
         if !input_set {
-            return Err(Error::new(E_FAIL, "encoder offers no NV12 input type"));
+            return Err(Error::new(
+                MF_E_INVALIDMEDIATYPE,
+                "encoder offers no NV12 input type",
+            ));
         }
 
         if let Some(api) = &codec_api {
@@ -872,14 +1113,20 @@ impl Encoder {
             setup,
             closing: Arc::default(),
             sync,
+            mean: AtomicU32::new(p.bitrate),
+            peak: p.max_bitrate.map(|peak| (p.bitrate, peak)),
+            last_rate: Mutex::default(),
+            hardware_retry: None,
             _manager: manager,
         })
     }
 
     /// One input from `texture` (NV12, on the encoder's device, at the encoder's size): for a
-    /// hardware encoder a sample that wraps it; for the software encoder a copy of it recorded
-    /// into a staging texture, which the pump thread reads into system memory before it
-    /// encodes. Neither waits for the GPU.
+    /// hardware encoder a sample that wraps it; for the software encoder the texture itself,
+    /// which `process_input` copies only once the input is taken, so an input that is refused
+    /// costs nothing. Neither waits for the GPU. A texture of another size or format than the
+    /// software encoder's is an error `is_wrong_frame` recognises: no later frame would fit
+    /// either.
     pub fn sample(
         &self,
         texture: &ID3D11Texture2D,
@@ -887,13 +1134,18 @@ impl Encoder {
         duration_100ns: i64,
     ) -> Result<Sample> {
         if let Some(sync) = &self.sync {
-            let input = SyncInput {
-                copy: sync.readbacks.copy(texture)?,
+            if !sync.readbacks.fits(texture) {
+                return Err(Error::new(
+                    MF_E_INVALIDMEDIATYPE,
+                    "the frame is not NV12 at the encoder's size",
+                ));
+            }
+            let frame = PendingFrame {
+                texture: texture.clone(),
                 time_100ns,
                 duration_100ns,
-                flushes: sync.flushes.load(Ordering::Acquire),
             };
-            return Ok(Sample(SampleKind::Readback(Mutex::new(Some(input)))));
+            return Ok(Sample(SampleKind::Readback(Mutex::new(Some(frame)))));
         }
         // SAFETY: valid texture on the device the MFT was given; the buffer holds a reference.
         let buffer =
@@ -949,28 +1201,64 @@ impl Encoder {
         set_codec_value(api, &CODECAPI_AVEncVideoForceKeyFrame, 1)
     }
 
-    /// The new mean bitrate. A synchronous MFT applies it on its pump thread, before the next
-    /// input; a refusal there is reported as `MfEvent::Note`.
+    /// The new mean bitrate. A session with a peak (`AVEncCommonMaxBitRate`: the software
+    /// encoder's peak-constrained VBR) gets its peak moved with it, at the same multiple of the
+    /// mean and in the order that keeps the mean under the peak at each step
+    /// (`software::peak_before_mean`). Both values are then read back.
+    ///
+    /// An asynchronous MFT is set here: an error means it refused, and `last_rate` has the
+    /// readback. A synchronous MFT is set on its pump thread, before the next input: `Ok` then
+    /// means queued, and the outcome, refusals included, arrives as `MfEvent::Rate`.
     pub fn set_bitrate(&self, bitrate: u32) -> Result<()> {
         let api = self.codec_api.as_ref().ok_or_else(Error::empty)?;
         if let Some(sync) = &self.sync {
             return sync.send(Cmd::Bitrate(bitrate));
         }
-        set_codec_value(api, &CODECAPI_AVEncCommonMeanBitRate, bitrate)
+        let old = self.mean.swap(bitrate, Ordering::AcqRel);
+        let change = apply_rate(api, old, bitrate, self.peak);
+        let refused = change.refused.join("; ");
+        *self.last_rate.lock().unwrap_or_else(|p| p.into_inner()) = Some(change);
+        if refused.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::new(E_FAIL, refused))
+        }
     }
 
-    /// `ProcessInput`; call only with a `METransformNeedInput` credit. A synchronous MFT's input
-    /// is queued for its pump thread, which reads the frame back and encodes it.
+    /// Makes a synchronous MFT's pump report `MfEvent::RetryHardware` once, `after` from when
+    /// `event_pump` is called: a stopgap software session (`HardwareSkip::Failed`) then ends, so
+    /// the stream rebuilds it and hardware is tried again. No effect on an asynchronous MFT.
+    pub fn retry_hardware_after(&mut self, after: Duration) {
+        self.hardware_retry = Some(after);
+    }
+
+    /// An asynchronous MFT's last `set_bitrate`, as asked and as read back. `None` before the
+    /// first, and for a synchronous MFT (see `MfEvent::Rate`).
+    pub fn last_rate(&self) -> Option<RateChange> {
+        self.last_rate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// `ProcessInput`; call only with a `METransformNeedInput` credit. For a synchronous MFT
+    /// this records the copy of the frame into a staging texture (no wait) and queues the input
+    /// for the pump thread, which reads the frame back and encodes it.
     pub fn process_input(&self, sample: &Sample) -> Result<()> {
         match (&sample.0, &self.sync) {
             // SAFETY: valid MFT and sample; the caller holds a NeedInput credit.
             (SampleKind::Surface(sample), None) => unsafe {
                 self.transform.ProcessInput(self.input_id, sample, 0)
             },
-            (SampleKind::Readback(input), Some(sync)) => {
-                let input = input.lock().unwrap_or_else(|p| p.into_inner()).take();
-                let input = input.ok_or_else(|| Error::new(E_FAIL, "the input was fed already"))?;
-                sync.send(Cmd::Input(input))
+            (SampleKind::Readback(frame), Some(sync)) => {
+                let frame = frame.lock().unwrap_or_else(|p| p.into_inner()).take();
+                let frame = frame.ok_or_else(|| Error::new(E_FAIL, "the input was fed already"))?;
+                sync.send(Cmd::Input(SyncInput {
+                    copy: sync.readbacks.copy(&frame.texture)?,
+                    time_100ns: frame.time_100ns,
+                    duration_100ns: frame.duration_100ns,
+                    flushes: sync.flushes.load(Ordering::Acquire),
+                }))
             }
             _ => Err(Error::new(E_FAIL, "the input is another encoder's")),
         }
@@ -993,10 +1281,14 @@ impl Encoder {
     }
 
     /// End of stream, then drain: remaining outputs and `METransformDrainComplete` follow. A
-    /// synchronous MFT holds no frame back between inputs, so there is nothing to drain.
+    /// synchronous MFT is drained by its pump thread (`MFT_MESSAGE_COMMAND_DRAIN`, then
+    /// `ProcessOutput` until it needs more input), which reports the frames it held back as
+    /// outputs, then `MfEvent::DrainComplete`, and goes on taking input. That pump also drains
+    /// by itself after any input that gave no output (an encoder whose low-latency mode is not
+    /// in effect holds a frame back), so a still screen's last frame comes out without this.
     pub fn drain(&self) -> Result<()> {
-        if self.sync.is_some() {
-            return Ok(());
+        if let Some(sync) = &self.sync {
+            return sync.send(Cmd::Drain);
         }
         // SAFETY: valid MFT; the messages carry no pointer.
         unsafe {
@@ -1025,6 +1317,13 @@ impl Encoder {
                 // The first input needs no event before it.
                 need_input: Cell::new(true),
                 draining: Cell::new(false),
+                outputs: Cell::new(0),
+                drained: Cell::new(false),
+                drain_noted: Cell::new(false),
+                drain_asked: Cell::new(false),
+                mean: Cell::new(self.mean.load(Ordering::Acquire)),
+                peak: self.peak,
+                retry_at: Cell::new(self.hardware_retry.map(|after| Instant::now() + after)),
             }),
         }
     }
@@ -1070,9 +1369,15 @@ pub enum MfEvent {
     /// session cannot go on.
     Failed(Failure),
     Other(u32),
-    /// A synchronous MFT refused a keyframe request or a bitrate on its pump thread; the session
-    /// goes on.
+    /// A synchronous MFT refused a keyframe request on its pump thread, or held a frame back
+    /// and was drained; the session goes on.
     Note(String),
+    /// A synchronous MFT's bitrate was changed on its pump thread: as asked, as read back, and
+    /// what it refused.
+    Rate(RateChange),
+    /// A stopgap software session's time is up (`Encoder::retry_hardware_after`): end it, so
+    /// the stream rebuilds the encoder and tries hardware first again.
+    RetryHardware,
     Shutdown,
 }
 
@@ -1135,6 +1440,19 @@ struct SyncPump {
     need_input: Cell<bool>,
     /// An input went in: collect output until the MFT asks for more input.
     draining: Cell<bool>,
+    /// Outputs collected since the last input.
+    outputs: Cell<u32>,
+    /// The MFT was told to drain since the last input.
+    drained: Cell<bool>,
+    /// The note about a held-back frame was given.
+    drain_noted: Cell<bool>,
+    /// `Encoder::drain` asked for this drain: `DrainComplete` follows its last output.
+    drain_asked: Cell<bool>,
+    /// The mean bitrate last set, and the session's first mean and peak (`Encoder::peak`).
+    mean: Cell<u32>,
+    peak: Option<(u32, u32)>,
+    /// When a stopgap session reports `RetryHardware` (`Encoder::retry_hardware_after`).
+    retry_at: Cell<Option<Instant>>,
 }
 
 // SAFETY: asynchronous MFTs are free-threaded (see `Encoder`), and
@@ -1147,6 +1465,67 @@ fn set_codec_value(api: &ICodecAPI, key: &GUID, value: u32) -> Result<()> {
     let v = variant(Val::U32(value));
     // SAFETY: valid ICodecAPI; the GUID pointer is valid for the call and VT_UI4 owns no memory.
     unsafe { api.SetValue(key, &v) }
+}
+
+/// Reads a codec property back as text.
+fn read_codec_value(api: &ICodecAPI, key: &GUID) -> Option<String> {
+    // SAFETY: valid ICodecAPI; the GUID pointer is valid for the call.
+    let mut v = unsafe { api.GetValue(key) }.ok()?;
+    let text = read_variant(&v);
+    // SAFETY: a VARIANT returned to us; clearing frees nothing for integer types and is
+    // required for any other.
+    let _ = unsafe { VariantClear(&mut v) };
+    text
+}
+
+/// Changes the mean bitrate from `old` to `mean` and, for a session with a peak (`peak`: its
+/// first mean and peak), the peak with it, in the order that keeps the pair valid; then reads
+/// both back. Call it on a thread that may call the MFT.
+fn apply_rate(api: &ICodecAPI, old: u32, mean: u32, peak: Option<(u32, u32)>) -> RateChange {
+    let peak =
+        peak.map(|(first_mean, first_peak)| software::scaled_peak(mean, first_mean, first_peak));
+    let mut refused = Vec::new();
+    let mut set = |key: &GUID, value: u32, name: &str| {
+        if let Err(e) = set_codec_value(api, key, value) {
+            refused.push(format!("{name} {value} refused: {e}"));
+        }
+    };
+    let set_peak = |set: &mut dyn FnMut(&GUID, u32, &str)| {
+        if let Some(peak) = peak {
+            set(
+                &CODECAPI_AVEncCommonMaxBitRate,
+                peak,
+                "AVEncCommonMaxBitRate",
+            );
+        }
+    };
+    if software::peak_before_mean(old, mean) {
+        set_peak(&mut set);
+        set(
+            &CODECAPI_AVEncCommonMeanBitRate,
+            mean,
+            "AVEncCommonMeanBitRate",
+        );
+    } else {
+        set(
+            &CODECAPI_AVEncCommonMeanBitRate,
+            mean,
+            "AVEncCommonMeanBitRate",
+        );
+        set_peak(&mut set);
+    }
+    RateChange {
+        mean,
+        peak,
+        mean_readback: read_codec_value(api, &CODECAPI_AVEncCommonMeanBitRate),
+        peak_readback: peak.and_then(|_| read_codec_value(api, &CODECAPI_AVEncCommonMaxBitRate)),
+        refused,
+    }
+}
+
+/// Whether `sample` refused a frame because it is not the encoder's size or format.
+pub fn is_wrong_frame(e: &Error) -> bool {
+    e.code() == MF_E_INVALIDMEDIATYPE
 }
 
 impl EventPump {
@@ -1173,11 +1552,43 @@ impl EventPump {
         loop {
             if sync.draining.get() {
                 match self.process_output() {
-                    Ok(Some(o)) => return MfEvent::Output(o),
-                    Ok(None) => sync.draining.set(false),
+                    Ok(Some(o)) => {
+                        sync.outputs.set(sync.outputs.get() + 1);
+                        return MfEvent::Output(o);
+                    }
+                    // The input gave no output: the MFT holds its frame back (low-latency mode
+                    // is not in effect), and on a still screen no later input would bring it
+                    // out. Drain, once per input, and collect what comes.
+                    Ok(None) if sync.outputs.get() == 0 && !sync.drained.replace(true) => {
+                        // SAFETY: valid MFT; the message carries no pointer.
+                        let drain =
+                            unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) };
+                        if drain.is_err() {
+                            sync.draining.set(false);
+                        }
+                        if !sync.drain_noted.replace(true) {
+                            return MfEvent::Note(match drain {
+                                Ok(()) => "the software encoder held a frame back (low-latency \
+                                           mode is not in effect): drained after each such input"
+                                    .into(),
+                                Err(e) => format!(
+                                    "the software encoder held a frame back and refused to \
+                                     drain: {e}"
+                                ),
+                            });
+                        }
+                    }
+                    // `MF_E_TRANSFORM_NEED_MORE_INPUT`: everything the MFT held is out.
+                    Ok(None) => {
+                        sync.draining.set(false);
+                        if sync.drain_asked.replace(false) {
+                            return MfEvent::DrainComplete;
+                        }
+                    }
                     Err(_) if closing() => return MfEvent::Shutdown,
                     Err(e) => {
                         sync.draining.set(false);
+                        sync.drain_asked.set(false);
                         return MfEvent::Failed(Failure::new(
                             e.code(),
                             format!("ProcessOutput: {e}"),
@@ -1188,8 +1599,25 @@ impl EventPump {
             if sync.need_input.replace(false) {
                 return MfEvent::NeedInput;
             }
+            let retry_in = sync
+                .retry_at
+                .get()
+                .map(|at| at.saturating_duration_since(Instant::now()));
+            if retry_in.is_some_and(|left| left.is_zero()) && !closing() {
+                sync.retry_at.set(None);
+                return MfEvent::RetryHardware;
+            }
             // `shutdown` closes the channel; what was queued before it is not worth encoding.
-            let cmd = sync.rx.as_ref().and_then(|rx| rx.recv().ok());
+            let cmd = match (&sync.rx, retry_in) {
+                (Some(rx), Some(left)) => match rx.recv_timeout(left) {
+                    Ok(cmd) => Some(cmd),
+                    // The stopgap's time is up: checked at the top of the next turn.
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                },
+                (Some(rx), None) => rx.recv().ok(),
+                (None, _) => None,
+            };
             let Some(cmd) = cmd.filter(|_| !closing()) else {
                 // End the stream on this thread, the MFT's only caller.
                 // SAFETY: valid MFT; the message carries no pointer. Errors are irrelevant now.
@@ -1208,9 +1636,27 @@ impl EventPump {
                     }
                 }
                 Cmd::Bitrate(bitrate) => {
-                    let key = &CODECAPI_AVEncCommonMeanBitRate;
-                    if let Some(note) = set(key, bitrate, "AVEncCommonMeanBitRate") {
-                        return note;
+                    if let Some(api) = &sync.codec_api {
+                        let old = sync.mean.replace(bitrate);
+                        return MfEvent::Rate(apply_rate(api, old, bitrate, sync.peak));
+                    }
+                }
+                Cmd::Drain => {
+                    // SAFETY: valid MFT; the message carries no pointer.
+                    let drain =
+                        unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) };
+                    match drain {
+                        // Collect until the MFT needs more input, then `DrainComplete`.
+                        Ok(()) => {
+                            sync.drained.set(true);
+                            sync.drain_asked.set(true);
+                            sync.draining.set(true);
+                        }
+                        Err(e) => {
+                            return MfEvent::Note(format!(
+                                "the software encoder refused to drain: {e}"
+                            ));
+                        }
                     }
                 }
                 Cmd::Flush(done) => {
@@ -1219,6 +1665,7 @@ impl EventPump {
                         let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
                     }
                     sync.draining.set(false);
+                    sync.drain_asked.set(false);
                     let _ = done.send(());
                 }
                 Cmd::Input(input) => {
@@ -1229,7 +1676,11 @@ impl EventPump {
                         continue;
                     }
                     match self.feed_sync(sync, input) {
-                        Ok(()) => sync.draining.set(true),
+                        Ok(()) => {
+                            sync.outputs.set(0);
+                            sync.drained.set(false);
+                            sync.draining.set(true);
+                        }
                         Err(_) if closing() => return MfEvent::Shutdown,
                         Err(e) => {
                             return MfEvent::Failed(Failure::new(

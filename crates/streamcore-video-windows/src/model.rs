@@ -96,6 +96,23 @@ pub struct EncoderSetup {
     /// `MFT_OUTPUT_STREAM_PROVIDES_SAMPLES` on the output stream.
     pub provides_output_samples: bool,
     pub notes: Vec<String>,
+    /// For a software session: why no hardware encoder was used. `None` for a hardware session.
+    #[serde(default)]
+    pub hardware_skipped: Option<crate::software::HardwareSkip>,
+}
+
+/// One change of the bitrate on a running session, as asked and as the encoder then reported
+/// it (`ICodecAPI` values read back after the change).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateChange {
+    /// `AVEncCommonMeanBitRate` as asked.
+    pub mean: u32,
+    /// `AVEncCommonMaxBitRate` as asked, for a session with a peak (it moves with the mean).
+    pub peak: Option<u32>,
+    pub mean_readback: Option<String>,
+    pub peak_readback: Option<String>,
+    /// What the encoder refused, if anything.
+    pub refused: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

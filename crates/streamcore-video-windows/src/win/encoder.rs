@@ -30,12 +30,22 @@
 //!
 //! The software encoder. When no hardware encoder configures, the session is Microsoft's
 //! software H.264 MFT (`crate::software`), a synchronous MFT that takes NV12 in system memory.
-//! Everything above holds for it, with the event thread as its only caller: `submit` records a
-//! GPU copy of the converted frame into a staging texture (no wait) and queues the input; the
-//! event thread waits for that copy, packs the frame into a memory buffer (the one CPU copy),
-//! encodes it, and reports the output and then `NeedInput`. Keyframe requests, bitrates and
-//! the flush travel the same queue. One frame is in the encoder at a time, so the time from
-//! `submit` to the output (H3 to H4) is readback and encode together.
+//! Everything above holds for it, with the event thread as its only caller: feeding an input
+//! (from `submit`, or for a held input from `NeedInput`) records a GPU copy of the converted
+//! frame into a staging texture (no wait; a submit refused `Busy` is never copied) and queues
+//! it; the event thread waits for that copy, packs the frame into a memory buffer (the one CPU
+//! copy), encodes it, and reports the output and then `NeedInput`. Keyframe requests, bitrates
+//! (the mean and, with it, the peak) and the flush travel the same queue. One frame is in the
+//! encoder at a time, so the time from `submit` to the output (H3 to H4) is readback and encode
+//! together. A frame of another size than the session's ends the session (a rebuild follows).
+//!
+//! Which encoder `create` gets (`mf::create_h264`): the first hardware encoder that configures.
+//! The software encoder only when hardware is not available (none listed for the adapter, or
+//! every one answered that it cannot do this stream) or when a hardware encoder that exists
+//! failed to start twice, the closing sessions waited for in between; that last kind is a
+//! stopgap, which ends itself after `software::hardware_retry_delay` so that the rebuild tries
+//! hardware again. A lost device is `DeviceLost`, never the software encoder. Why a session is
+//! on software is `EncoderSetup::hardware_skipped` (also `SessionStats::hardware_skipped`).
 
 use super::surfaces::Surfaces;
 use super::sys::com::{Apartment, now_ns};
@@ -45,11 +55,11 @@ use crate::clock::ns_to_hundred_ns;
 use crate::h264::annexb::{avcc_config, split_access_unit};
 use crate::h264::sps::{self, Colour, Sps};
 use crate::mft::{Accept, MftBook, failure_report, permit_target};
-use crate::model::EncoderSetup;
-use crate::software;
+use crate::model::{EncoderSetup, RateChange};
+use crate::software::{self, HardwareSkip};
 use crate::trace::Recorder;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -107,7 +117,16 @@ pub struct SessionStats {
     pub busy: u64,
     pub held: u64,
     pub errors: Vec<String>,
+    /// For a software session: why no hardware encoder was used (also in `setup`). `None`
+    /// while the last session created is a hardware one.
+    pub hardware_skipped: Option<HardwareSkip>,
+    /// The last bitrate change (`set_rate`) as asked and as the encoder read it back.
+    pub rate: Option<RateChange>,
 }
+
+/// How long a create waits for this factory's closing sessions before it tries the hardware
+/// encoders a second time. Well inside the stream's bound on a create.
+const HARDWARE_RETRY_WAIT: Duration = Duration::from_millis(750);
 
 pub struct MfEncoderFactory {
     gpu: Arc<Gpu>,
@@ -122,6 +141,9 @@ pub struct MfEncoderFactory {
     /// The bench's `--rate-control`: the mode and, for peak-constrained VBR, the peak as a
     /// multiple of the mean. Streams use unconstrained VBR.
     rate_control: Mutex<(u32, Option<f64>)>,
+    /// Stopgap software sessions (`HardwareSkip::Failed`) created in a row, since the last
+    /// hardware session: how long the next one runs before it ends itself.
+    stopgaps: AtomicU32,
 }
 
 impl MfEncoderFactory {
@@ -141,6 +163,7 @@ impl MfEncoderFactory {
             stats: Arc::default(),
             closers: Arc::default(),
             rate_control: Mutex::new((mf::RATE_CONTROL_VBR, None)),
+            stopgaps: AtomicU32::new(0),
         })
     }
 
@@ -182,9 +205,14 @@ impl MfEncoderFactory {
 }
 
 impl EncoderFactory for MfEncoderFactory {
-    /// The encoders `create` tries, in its order: the adapter's hardware encoders, then the
-    /// software encoder (`hardware: false`, with the ceiling a host should plan within:
-    /// `software::MAX_WIDTH` x `MAX_HEIGHT` at `MAX_FPS`). `low_latency_rate_control` is
+    /// The encoders `create` tries, in creation order: the adapter's hardware encoders as Media
+    /// Foundation lists them (or, when it lists none, as registered), then the software encoder
+    /// (`hardware: false`, with the ceiling a host should plan within: `software::MAX_WIDTH` x
+    /// `MAX_HEIGHT` at `MAX_FPS`). A create uses the first entry that configures; when the
+    /// first fails it takes the next hardware entry, and the software entry only for a stated
+    /// reason (`mf::create_h264`: no hardware entry, every one answered that it cannot do the
+    /// stream, or one failed to start twice). So the first entry is what a stream gets when its
+    /// hardware works, and `EncoderInfo::hardware` on the created session says which it got. `low_latency_rate_control` is
     /// `Confirmed` for an encoder whose last session here read low-latency mode back, and
     /// `Requested` until one has. LTR, temporal layers and intra refresh are not used by this
     /// backend on either tier: `Unsupported`.
@@ -247,11 +275,6 @@ impl EncoderFactory for MfEncoderFactory {
         }
         // The executor's helper thread: join the process MTA for the MFT's lifetime calls.
         let _apartment = Apartment::mta().map_err(|_| MediaError::Internal)?;
-        // Hardware encoders first, the software encoder last.
-        let candidates = mf::h264_candidates(self.gpu.luid, self.gpu.vendor_id());
-        if candidates.is_empty() {
-            return Err(MediaError::Unsupported);
-        }
         let (rate_control, peak) = *lock(&self.rate_control);
         let bitrate = u32::try_from(spec.bitrate_bps).unwrap_or(u32::MAX);
         let params = Params {
@@ -262,22 +285,40 @@ impl EncoderFactory for MfEncoderFactory {
             rate_control,
             max_bitrate: peak.map(|k| (f64::from(bitrate) * k).min(f64::from(u32::MAX)) as u32),
         };
-        // The first that configures: a directly created candidate may not take NV12 -> H.264,
-        // and a computer whose hardware encoders all fail still has the software one.
-        let encoder = candidates
-            .iter()
-            .find_map(
-                |candidate| match Encoder::create(candidate, &self.gpu, &params) {
-                    Ok(encoder) => Some(encoder),
-                    Err(e) => {
-                        lock(&self.stats)
-                            .errors
-                            .push(format!("create {}: {e}", candidate.info.name));
-                        None
-                    }
-                },
-            )
-            .ok_or(MediaError::EncoderFailed { recoverable: false })?;
+        // The first hardware encoder that configures; the software encoder only when hardware
+        // is not available, or failed twice with the closing sessions waited for in between
+        // (a driver's session limit can refuse a new session while the old one is released).
+        let created = mf::create_h264(&self.gpu, &params, &|| {
+            self.wait_sessions(HARDWARE_RETRY_WAIT);
+        });
+        {
+            let mut s = lock(&self.stats);
+            s.errors.extend(created.errors);
+            if created.device_lost {
+                return Err(MediaError::DeviceLost);
+            }
+        }
+        let mut encoder = match created.encoder {
+            Ok(encoder) => encoder,
+            Err(e) => {
+                lock(&self.stats).errors.push(format!("no encoder: {e}"));
+                return Err(MediaError::EncoderFailed { recoverable: false });
+            }
+        };
+        match encoder.setup.hardware_skipped {
+            // A stopgap: it ends itself after a while, and the rebuild tries hardware again.
+            Some(HardwareSkip::Failed) => {
+                let after =
+                    software::hardware_retry_delay(self.stopgaps.fetch_add(1, Ordering::AcqRel));
+                encoder.setup.notes.push(format!(
+                    "the session ends itself after {} s so that hardware is tried again",
+                    after.as_secs()
+                ));
+                encoder.retry_hardware_after(after);
+            }
+            Some(_) => {}
+            None => self.stopgaps.store(0, Ordering::Release),
+        }
         let info = EncoderInfo {
             codec: Codec::H264,
             name: encoder.setup.name.clone(),
@@ -286,6 +327,7 @@ impl EncoderFactory for MfEncoderFactory {
         };
         {
             let mut s = lock(&self.stats);
+            s.hardware_skipped = encoder.setup.hardware_skipped;
             s.setup = Some(encoder.setup.clone());
             s.sessions += 1;
         }
@@ -529,6 +571,14 @@ impl Inner {
         }
     }
 
+    /// A bitrate change as the encoder took it: kept for the stats, its refusals as errors.
+    fn rate_changed(&self, change: RateChange) {
+        for refusal in &change.refused {
+            self.record_error(refusal.clone());
+        }
+        lock(&self.stats).rate = Some(change);
+    }
+
     fn record_error(&self, error: String) {
         let mut s = lock(&self.stats);
         if s.errors.len() < 50 {
@@ -590,6 +640,17 @@ fn event_main(inner: &Inner, pump: &mf::EventPump) {
             MfEvent::Output(o) => inner.on_output(o),
             MfEvent::DrainComplete | MfEvent::NoOutput | MfEvent::Other(_) => {}
             MfEvent::Note(note) => inner.record_error(note),
+            MfEvent::Rate(change) => inner.rate_changed(change),
+            MfEvent::RetryHardware => {
+                // Reported as a recoverable session failure: the stream rebuilds the encoder
+                // (one `EncoderFailed` for its observer), and the new create tries hardware first.
+                inner.fail(mf::Failure {
+                    message: "stopgap software session ended so that hardware is tried again"
+                        .into(),
+                    device_lost: false,
+                });
+                break;
+            }
             MfEvent::Failed(f) => {
                 inner.fail(f);
                 break;
@@ -699,10 +760,24 @@ impl StreamEncoder for MfEncoder {
             };
         }
         let time = ns_to_hundred_ns(opts.pts_ns);
-        // A hardware encoder's sample wraps the texture; the software encoder's records a copy
-        // of it for the event thread to read back. Neither waits.
+        // A hardware encoder's sample wraps the texture; the software encoder's only names it,
+        // and the copy for the readback is recorded when the input is fed (`feed`), so a submit
+        // refused `Busy` costs no copy. Neither waits.
         let sample = match inner.encoder.sample(&texture, time, inner.duration_100ns) {
             Ok(s) => s,
+            Err(e) if mf::is_wrong_frame(&e) => {
+                // No later frame would fit this session either: end it, so the stream rebuilds
+                // the encoder for the frames it now converts (and fails, by its rebuild budget,
+                // if they still do not fit), rather than refuse every frame for good.
+                inner.fail(mf::Failure {
+                    message: format!("submit: {e}"),
+                    device_lost: false,
+                });
+                let error = lock(&inner.failure)
+                    .clone()
+                    .unwrap_or(MediaError::EncoderFailed { recoverable: true });
+                return SubmitResult::Failed { error };
+            }
             Err(_) => {
                 return SubmitResult::Failed {
                     error: MediaError::OutOfResources,
@@ -751,12 +826,20 @@ impl StreamEncoder for MfEncoder {
         }
     }
 
+    /// The new mean bitrate; a session with a peak (the software encoder's) has it moved with
+    /// the mean. A hardware encoder is set here, and a refusal is the error. The software
+    /// encoder is set by its event thread before the next frame, so `Ok` means queued: what it
+    /// took and what it refused is in the factory's `stats` (`rate`, and `errors`).
     fn set_rate(&self, update: RateUpdate) -> Result<(), MediaError> {
         let inner = self.inner.as_ref().ok_or(MediaError::Internal)?;
-        inner
+        let result = inner
             .encoder
             .set_bitrate(u32::try_from(update.bitrate_bps).unwrap_or(u32::MAX))
-            .map_err(|_| MediaError::Unsupported)
+            .map_err(|_| MediaError::Unsupported);
+        if let Some(change) = inner.encoder.last_rate() {
+            lock(&inner.stats).rate = Some(change);
+        }
+        result
     }
 
     fn invalidate(&self) -> InvalidateOutcome {
