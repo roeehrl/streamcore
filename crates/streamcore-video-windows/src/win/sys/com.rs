@@ -20,7 +20,7 @@ use windows::Win32::System::Threading::{
     CreateWaitableTimerExW, GetCurrentProcess, GetProcessInformation, GetSystemTimes,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
     PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetEvent, SetProcessInformation,
-    SetWaitableTimer, TIMER_ALL_ACCESS,
+    SetWaitableTimer, TIMER_ALL_ACCESS, WaitForSingleObject,
 };
 use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
@@ -197,6 +197,15 @@ pub fn wait(handles: &[HANDLE], timeout_ms: u32) -> Wake {
     } else {
         Wake::Input
     }
+}
+
+/// Waits for `handle` alone, up to `timeout`: true when it was signalled, false on a timeout or
+/// a failed wait. Unlike `wait` it is not woken by window messages, so a loop around it ends
+/// when its time is up. For worker threads; never on a stream executor.
+pub fn wait_handle(handle: HANDLE, timeout: std::time::Duration) -> bool {
+    let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+    // SAFETY: `handle` is a live handle owned by the caller for the duration of the call.
+    unsafe { WaitForSingleObject(handle, ms.min(u32::MAX - 1)) == WAIT_OBJECT_0 }
 }
 
 /// Dispatches every queued message on this thread. This is where `FrameArrived` runs when the

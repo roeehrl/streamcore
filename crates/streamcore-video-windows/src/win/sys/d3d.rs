@@ -2,11 +2,12 @@
 //! convert fence, barcode readback, whole-frame readback for the software encoder and the WinRT
 //! interop for WGC.
 
-use super::com::{Event, Wake, wait};
+use super::com::{Event, wait_handle};
 use crate::software::{mapped_nv12_len, nv12_len, pack_nv12};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use windows::Graphics::Capture::GraphicsCaptureItem;
 use windows::Graphics::DirectX::Direct3D11::{IDirect3DDevice, IDirect3DSurface};
 use windows::Win32::Devices::Display::{
@@ -560,7 +561,7 @@ impl Readback {
 const MAX_FRAME_READBACKS: usize = 4;
 
 /// How long a read waits for the GPU to finish the copy before it maps anyway.
-const FRAME_COPY_WAIT_MS: u32 = 1000;
+const FRAME_COPY_WAIT: Duration = Duration::from_secs(1);
 
 /// Whole-frame readback for an encoder that takes its input in system memory: NV12 staging
 /// textures of one size, each filled by a GPU copy of a converted frame and then mapped.
@@ -639,11 +640,7 @@ impl FrameReadbacks {
     /// texture and flushes, and returns at once: nothing here waits for the GPU. The copy is
     /// queued behind whatever was recorded for `src` before, so it reads the finished frame.
     pub fn copy(self: &Arc<Self>, src: &ID3D11Texture2D) -> Result<FrameCopy> {
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: valid texture; `desc` is a valid out pointer.
-        unsafe { src.GetDesc(&mut desc) };
-        if (desc.Width, desc.Height) != (self.width, self.height) || desc.Format != DXGI_FORMAT_NV12
-        {
+        if !self.fits(src) {
             return Err(Error::new(
                 E_INVALIDARG,
                 "the frame is not NV12 at the encoder's size",
@@ -665,6 +662,14 @@ impl FrameReadbacks {
             staging: Some(staging),
             value,
         })
+    }
+
+    /// Whether `src` can be copied: an NV12 texture of this size.
+    pub fn fits(&self, src: &ID3D11Texture2D) -> bool {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: valid texture; `desc` is a valid out pointer.
+        unsafe { src.GetDesc(&mut desc) };
+        (desc.Width, desc.Height) == (self.width, self.height) && desc.Format == DXGI_FORMAT_NV12
     }
 
     /// Bytes of one packed frame.
@@ -696,9 +701,12 @@ impl FrameCopy {
                 && fence.completed() < value
                 && fence.notify(value, event).is_ok()
             {
-                // Bounded: a lost device must not wedge the thread (`Map` then reports it).
+                // Bounded by a deadline that elapses whatever wakes the wait: a lost device
+                // must not wedge the thread (`Map` then reports it).
+                let deadline = Instant::now() + FRAME_COPY_WAIT;
                 while fence.completed() < value {
-                    if wait(&[event.raw()], FRAME_COPY_WAIT_MS) == Wake::Timeout {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() || !wait_handle(event.raw(), left) {
                         break;
                     }
                 }
