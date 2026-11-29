@@ -11,7 +11,7 @@ use streamcore_transport::{
 };
 use streamcore_usb::{
     UsbDevice, UsbError, UsbEvent, UsbPipeProvider, UsbService,
-    adb::{AdbEndpoints, AdbProvider, AdbServer, AdbTarget},
+    adb::{AdbDeviceState, AdbEndpoints, AdbNotReady, AdbProvider, AdbServer, AdbTarget},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -211,6 +211,121 @@ async fn tracking_reports_attach_and_detach_and_a_pipe_carries_a_pinned_session(
             .unwrap(),
         None
     );
+}
+
+fn not_ready(serial: &str, state: AdbDeviceState, model: Option<&str>) -> AdbNotReady {
+    AdbNotReady {
+        serial: serial.into(),
+        state,
+        model: model.map(str::to_owned),
+    }
+}
+
+#[tokio::test]
+async fn tracking_keeps_the_devices_that_are_not_ready_apart_from_the_events() {
+    let device_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (listings, receiver) = mpsc::channel(4);
+    let server = fake_server(device_listener.local_addr().unwrap(), receiver).await;
+    let provider = Arc::new(provider(server));
+    assert!(provider.not_ready().is_empty());
+    let mut changes = provider.not_ready_changes();
+    let (events, mut seen) = mpsc::unbounded_channel();
+    tokio::spawn({
+        let provider = provider.clone();
+        async move {
+            loop {
+                let event = provider.next_event().await;
+                let ended = event.is_none();
+                if events.send(event).is_err() || ended {
+                    break;
+                }
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // A device that has not allowed debugging, and a network entry: no
+    // event, and the cabled one is listed with its state.
+    listings
+        .send("OTHER unauthorized usb:1-2 transport_id:1\n192.0.2.9:5555 offline\n".into())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), changes.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        *changes.borrow_and_update(),
+        [not_ready("OTHER", AdbDeviceState::Unauthorized, None)]
+    );
+    assert!(
+        seen.try_recv().is_err(),
+        "a device that is not ready is no event"
+    );
+
+    // Allowed on the device: it is ready, which is an event, and no longer
+    // listed here. Another one is offline, with a model.
+    listings
+        .send(format!(
+            "{SERIAL} device usb:1-1 transport_id:1\nOTHER offline usb:1-2 model:Tablet_9\n"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), seen.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        Some(UsbEvent::Attached(device(SERIAL)))
+    );
+    assert_eq!(
+        provider.not_ready(),
+        [not_ready(
+            "OTHER",
+            AdbDeviceState::Offline,
+            Some("Tablet_9")
+        )]
+    );
+    changes.borrow_and_update();
+
+    // The same listing again changes nothing.
+    listings
+        .send(format!(
+            "{SERIAL} device usb:1-1 transport_id:1\nOTHER offline usb:1-2 model:Tablet_9\n"
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!changes.has_changed().unwrap());
+    assert!(seen.try_recv().is_err());
+
+    // The server stops: the ready device is detached, the events end, and
+    // nothing is listed as not ready.
+    drop(listings);
+    for expected in [Some(UsbEvent::Detached(device(SERIAL))), None] {
+        let event = tokio::time::timeout(Duration::from_secs(2), seen.recv()).await;
+        assert_eq!(event.unwrap().unwrap(), expected);
+    }
+    assert!(provider.not_ready().is_empty());
+}
+
+#[tokio::test]
+async fn the_server_lists_the_devices_that_are_not_ready_now() {
+    let server = AdbServer::new(
+        lying_server(
+            b"OKAY004cFAKE0001 device usb:1-1\nFAKE0002 unauthorized usb:1-2\nemulator-5554 offline\n",
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        server.not_ready().await.unwrap(),
+        [not_ready("FAKE0002", AdbDeviceState::Unauthorized, None)]
+    );
+    let ready: Vec<_> = server.devices().await.unwrap().into_iter().collect();
+    assert_eq!(ready, ["FAKE0001"]);
+    // A listing longer than any real one: refused before it is read.
+    let server = AdbServer::new(lying_server(b"OKAYffff").await).unwrap();
+    assert!(matches!(server.not_ready().await, Err(UsbError::Protocol)));
 }
 
 /// A server that answers each connection with `reply` and closes.

@@ -1,6 +1,7 @@
 //! Checks the adb provider against a real adb server: prints the server's
-//! version and the ready cabled devices, and with a port opens one pipe to
-//! that TCP port on the device, sends a line and prints what comes back.
+//! version, the ready cabled devices and those that are not ready, and with a
+//! port opens one pipe to that TCP port on the device, sends a line and prints
+//! what comes back.
 //!
 //!     adb_probe [--server 127.0.0.1:5037] [--port PORT [--serial SERIAL]]
 //!
@@ -29,6 +30,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("ready cabled devices: {}", devices.len());
     for device in &devices {
         println!("  {device}");
+    }
+    for device in server.not_ready().await? {
+        let model = device.model.as_deref().unwrap_or("no model");
+        println!(
+            "  {} is not ready: {:?} ({model})",
+            device.serial, device.state
+        );
     }
     let Some(port) = port else { return Ok(()) };
     let serial = match serial {
