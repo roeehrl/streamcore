@@ -646,19 +646,42 @@ Desktop Duplication or GDI (on their own thread) when WGC shows nothing, and dua
 - **Encoder order (as shipped).** A stream's encoder is the first of these that configures:
   the hardware H.264 MFTs `MFTEnum2` lists for the stream's adapter; when it lists none, the
   adapter vendor's registered hardware MFTs, created directly; last, Microsoft's software H.264
-  encoder MFT. NVENC is not built. The software encoder ends the list on every computer, so one
-  with no usable hardware encoder (a virtual machine, a basic display driver, a GPU without an
-  H.264 encoder) still gets a picture.
+  encoder MFT (by its class id: no other synchronous H.264 MFT a computer has registered is
+  used). NVENC is not built. `EncoderFactory::probe` lists the same entries in this creation
+  order, so its first entry is what a stream gets when its hardware works.
+- **When the software encoder is used (as shipped).** Not for any hardware failure: a create
+  moves to the next hardware entry when one fails, and to the software encoder only when
+  hardware is not available, that is no hardware MFT is listed or registered for the adapter,
+  or every one answered "cannot" (`E_NOTIMPL`, no such interface or class, the media types
+  refused, `MF_E_UNSUPPORTED_*` and the like). Any other failure of a hardware MFT that exists
+  (a driver error, a session limit while the previous session is still being released) is tried
+  once more after the factory's closing sessions have been waited for (at most 750 ms); if it
+  fails again the software encoder is created as a stopgap, so the host still gets a picture,
+  and that session ends itself after 15 s (then 30, 60, 120, at most 240 s in a row) with a
+  recoverable session failure, so the stream's rebuild tries hardware first again. A lost device
+  is `DeviceLost`, never the software encoder. Why a session is on software is typed:
+  `EncoderSetup::hardware_skipped` (`Forced`, `NoneListed`, `NotAvailable`, `Failed`), also in
+  the factory's `SessionStats`. The classification is `software::classify_hardware_error`, a
+  pure function with unit tests. So a computer with no usable hardware encoder (a virtual
+  machine, a basic display driver, a GPU without an H.264 encoder) still gets a picture, and
+  one whose encoder failed for a moment does not stay on the CPU.
 - **The software encoder (as shipped).** A synchronous MFT that takes NV12 in system memory.
-  The session's event thread is its only caller; `submit` records a GPU copy of the converted
-  frame into a staging texture and returns, and that thread waits for the copy, packs the frame
-  into a memory buffer and encodes it: one GPU copy and one CPU copy of 1.5 bytes per pixel a
-  frame, one frame in the encoder at a time. It is set for interactive use (low-latency mode, no
-  B frames, no periodic keyframe, fastest quality-versus-speed setting, at most 4 worker
-  threads and never more than half the logical processors, peak-constrained VBR at twice the
-  mean in place of the unconstrained VBR of 6.3.1, each value read back). Its `EncoderCaps` say
-  `hardware: false` and advertise the ceiling above, 1920x1080 at 30 fps, which a host plans
-  within; LTR, temporal layers and intra refresh stay `Unsupported`, and low-latency rate
+  The session's event thread is its only caller; feeding an input (a submit the encoder takes,
+  never one refused `Busy`) records a GPU copy of the converted frame into a staging texture,
+  and that thread waits for the copy (a bounded wait that ends after 1 s whatever wakes it),
+  packs the frame into a memory buffer and encodes it: one GPU copy and one CPU copy of 1.5
+  bytes per pixel a frame, one frame in the encoder at a time. A frame of another size than the
+  session's ends the session, so the stream rebuilds it. It is set for interactive use
+  (low-latency mode, no B frames, no periodic keyframe, fastest quality-versus-speed setting,
+  at most 4 worker threads and never more than half the logical processors, peak-constrained
+  VBR at twice the mean in place of the unconstrained VBR of 6.3.1, each value read back). A
+  rate change moves the peak with the mean, at the same multiple, the peak first when the rate
+  rises and the mean first when it falls, and reads both back. If the encoder gives no output
+  for an input (its low-latency mode is not in effect) it is drained at once, so a still
+  screen's last frame comes out. Its `EncoderCaps` say `hardware: false` and advertise the
+  ceiling above, 1920x1080 at 30 fps, read as two bounds each on its own (at most 1920x1080
+  pixels in either orientation, at most 30 fps: 1280x720 at 60 is above it), which a host
+  plans within; LTR, temporal layers and intra refresh stay `Unsupported`, and low-latency rate
   control is `Confirmed` only once a session has read it back.
 - **Adapter policy (as shipped).** Per output: its own adapter if that has a hardware H.264
   MFT; else a discrete adapter that has one, else any other adapter that has one (WGC then

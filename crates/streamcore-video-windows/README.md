@@ -49,16 +49,33 @@ encoder exists. `win::probe::run` is the bench's full probe, which also times th
   the encoder can be fed from the STA executor while its events are drained from an MTA
   helper thread. Opening a synchronous-only hardware MFT fails with "not an asynchronous MFT",
   and `bench probe` reports `async` for the encoder it used.
-- **The software encoder is the last fallback.** A stream's encoder is the first of these that
-  configures (`win::sys::mf::h264_candidates`, the order in `software::order`): the hardware
-  H.264 MFTs Media Foundation lists for the stream's adapter; when it lists none, the adapter
-  vendor's registered hardware MFTs, created directly; and last Microsoft's software H.264
-  encoder MFT (the synchronous encoders Media Foundation lists or, when it lists none, that
-  encoder by its class id). So a computer with no usable hardware encoder (a virtual machine, a
-  basic display driver, a GPU without an H.264 encoder) still gets a picture. The adapter
+- **The software encoder is the last fallback.** The encoders are tried in this order
+  (`win::sys::mf::create_h264`; `EncoderFactory::probe` lists them in the same order): the
+  hardware H.264 MFTs Media Foundation lists for the stream's adapter; when it lists none, the
+  adapter vendor's registered hardware MFTs, created directly; and last Microsoft's software
+  H.264 encoder MFT, taken by its class id from what Media Foundation lists or created from it
+  (no other synchronous H.264 MFT is used). A failed hardware create moves to the next hardware
+  entry; the software encoder is used only for a stated reason, decided by
+  `software::after_hardware` from the `HRESULT`s (`software::classify_hardware_error`):
+  - no hardware MFT is listed or registered for the adapter (`HardwareSkip::NoneListed`), or
+    every one answered "cannot" (`E_NOTIMPL`, `E_NOINTERFACE`, a class not registered, the
+    media types refused, `MF_E_UNSUPPORTED_*` and the like: `NotAvailable`): software at once;
+  - any other failure of a hardware MFT that exists (a driver error, a session limit while the
+    previous session is still being released) is retried once, after the factory's closing
+    sessions have been waited for (at most 750 ms). If it fails again the software encoder is
+    a stopgap (`Failed`), so the host still has a picture; that session ends itself after
+    `software::hardware_retry_delay` (15 s, doubling to at most 240 s while it keeps
+    happening) with a recoverable session failure, and the stream's rebuild tries hardware
+    first again;
+  - a lost device is `DeviceLost`, never the software encoder.
+
+  The reason is typed: `EncoderSetup::hardware_skipped` (`Forced` for `--encoder software`),
+  also `SessionStats::hardware_skipped`, with a note in the setup. So a computer with no usable
+  hardware encoder (a virtual machine, a basic display driver, a GPU without an H.264 encoder)
+  still gets a picture, and one whose encoder failed for a moment goes back to it. The adapter
   policy's `Software` choice names the display's own adapter: capture and convert run on its
-  device and the encoder is fed from it. The fallback is chosen when an encoder is created; a
-  hardware session that fails later is rebuilt on the same order, hardware first.
+  device and the encoder is fed from it. A hardware session that fails later is rebuilt on the
+  same order, hardware first.
   - *One thread calls it.* The software encoder is a synchronous MFT and promises nothing
     about threads, so after its creation only the session's event thread calls it. `submit`,
     keyframe requests, `set_rate` and the invalidate's flush put a message on a channel; the
@@ -68,10 +85,13 @@ encoder exists. `win::probe::run` is the bench's full probe, which also times th
     behind. Dropping the encoder closes the channel; the event thread ends the stream after the
     frame it is encoding and the MFT is released once that thread is done.
   - *How a frame reaches it.* The encoder takes NV12 in system memory; the converted frame is
-    an NV12 texture. `submit` records a copy of that texture into an NV12 staging texture on
+    an NV12 texture. Feeding the input (in `submit`, or at `NeedInput` for a held one; never
+    for a submit refused `Busy`) records a copy of that texture into an NV12 staging texture on
     the same immediate context (so it runs after the convert that wrote the frame), signals a
-    fence and flushes, without waiting. The event thread waits for that fence (not inside
-    `Map`, which would hold the device lock the executor needs), maps the staging texture and
+    fence and flushes, without waiting. A frame of another size than the session's ends the
+    session, so the stream rebuilds it. The event thread waits for that fence (not inside
+    `Map`, which would hold the device lock the executor needs; the wait ends after 1 s
+    whatever wakes it, and `Map` then reports a lost device), maps the staging texture and
     packs it into a 64-byte-aligned Media Foundation memory buffer, dropping the row padding
     (`software::pack_nv12`). Per frame that is one GPU copy and one CPU copy of 1.5 bytes per
     pixel (about 3 MB at 1920x1080) and one buffer allocation; up to four staging textures are
@@ -86,7 +106,12 @@ encoder exists. `win::probe::run` is the bench's full probe, which also times th
     for unconstrained VBR, which by its definition bounds only the mean, so on the CPU encoder
     they get peak-constrained VBR with the peak (`AVEncCommonMaxBitRate`) at twice the mean; any other
     `--rate-control` is kept as asked. `set_rate` changes `AVEncCommonMeanBitRate` between
-    frames; a value the encoder refuses there is reported in the session's errors.
+    frames and moves `AVEncCommonMaxBitRate` with it at the same multiple, the peak first when
+    the rate rises and the mean first when it falls, so the pair is valid after each step; both
+    are read back into `SessionStats::rate`, and a value the encoder refuses is reported there
+    and in the session's errors. An input that gives no output (the encoder's low-latency mode
+    is not in effect) is drained at once (`MFT_MESSAGE_COMMAND_DRAIN`, then `ProcessOutput`
+    until it needs more input), so a still screen's last frame comes out.
   - *What a host is told.* `EncoderCaps::hardware` and `EncoderInfo::hardware` are false, and
     the caps advertise 1920x1080 at 30 fps (`software::MAX_WIDTH`, `MAX_HEIGHT`, `MAX_FPS`),
     the design's figure for this encoder: a host plans the stream within it. The encoder does
@@ -96,7 +121,13 @@ encoder exists. `win::probe::run` is the bench's full probe, which also times th
     used on either tier: `Unsupported`.
   - *Bench.* `--encoder software` makes `probe` and `bench` use the software encoder on any
     PC (`--encoder hardware` leaves it out; the default tries hardware first). The report then
-    reads `encoder ... (software)`, with a note that frames are read back.
+    reads `encoder ... (software)`, with a note that frames are read back, and `hardware
+    skipped: ...`. `probe --set-rate BPS` changes the rate once and prints the mean and peak as
+    read back; `probe --drain` feeds frames back to back and drains them; `--low-latency off`
+    creates sessions without low-latency mode; `--fail-hardware HRESULT[:N]` makes every
+    hardware create fail with that code (in the first N rounds), to exercise the classification,
+    the retry and the stopgap on a PC whose hardware encoder works. `report` prints each
+    adapter's create order.
 - **Regions.** WGC captures the whole display (`region_in_surface: false`); the video
   processor crops `ConvertJob::source`, so a region needs the convert path and follows live
   moves without touching the capture.
