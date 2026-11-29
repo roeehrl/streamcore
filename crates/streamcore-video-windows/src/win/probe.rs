@@ -1,4 +1,5 @@
-//! Encoder probe (design doc 3.3, 4.2): creates the hardware H.264 MFT on the adapter, feeds it
+//! Encoder probe (design doc 3.3, 4.2): creates the adapter's H.264 MFT (the first that
+//! configures: a hardware one, else the software encoder), feeds it
 //! one frame at a time and waits after each for output, so `min_inputs_before_output` (which sets
 //! the permit target) is the number of inputs it took to get the first access unit; then times
 //! `ProcessInput` -> `ProcessOutput` with one frame in flight. Runs on its own thread with blocking
@@ -6,7 +7,7 @@
 
 use super::sys::com::{Apartment, MediaFoundation, now_ns};
 use super::sys::d3d::Gpu;
-use super::sys::mf::{Encoder, MfEvent, Params, RATE_CONTROL_VBR, hardware_h264};
+use super::sys::mf::{Encoder, MfEvent, Params, RATE_CONTROL_VBR, h264_candidates};
 use super::{Error, err, os_build};
 use crate::clock::ns_to_hundred_ns;
 use crate::h264::annexb::{NAL_SPS, find};
@@ -87,7 +88,10 @@ impl Feeder<'_> {
             self.picture
         };
         let frame = &self.frames[index as usize];
-        let sample = Encoder::sample(frame, self.fed as i64 * self.duration, self.duration).ok()?;
+        let sample = self
+            .encoder
+            .sample(frame, self.fed as i64 * self.duration, self.duration)
+            .ok()?;
         if self.fed == 0 {
             let _ = self.encoder.force_keyframe();
         }
@@ -163,7 +167,8 @@ pub fn run(
     probe(luid, params, gap, true)
 }
 
-/// How many inputs the adapter's hardware H.264 encoder takes before its first output, fed one
+/// How many inputs the adapter's H.264 encoder (the one a stream would get: the first hardware
+/// encoder that configures, else the software encoder) takes before its first output, fed one
 /// at a time at this size and rate: the figure [`MfEncoderFactory::new`] takes and a stream's
 /// permit target follows ([`plan_permits`]). `Ok(None)` when the encoder gave no output within
 /// eight inputs.
@@ -209,9 +214,9 @@ fn probe(luid: u64, params: Params, gap: Option<Gap>, timed: bool) -> Result<Pro
     let (width, height, fps) = (params.width, params.height, params.fps);
     let _apartment = Apartment::mta().map_err(err("CoInitializeEx"))?;
     let gpu = Gpu::create(Some(luid)).map_err(err("D3D11 device"))?;
-    let candidates = hardware_h264(luid, gpu.vendor_id()).map_err(err("MFTEnum2"))?;
+    let candidates = h264_candidates(luid, gpu.vendor_id());
     if candidates.is_empty() {
-        return Err("no hardware H.264 encoder MFT on this adapter".into());
+        return Err("no H.264 encoder MFT for this adapter".into());
     }
     // The first that configures: a directly created candidate may not take NV12 -> H.264.
     let mut failures = Vec::new();
@@ -282,8 +287,8 @@ fn probe(luid: u64, params: Params, gap: Option<Gap>, timed: bool) -> Result<Pro
                 // Its own device: a second session on the timed one's device stalled in testing.
                 let warm_gpu = Gpu::create(Some(luid)).map_err(err("keep-warm D3D11 device"))?;
                 // A fresh activation object: activating the timed one's again returns its MFT.
-                let fresh = hardware_h264(luid, warm_gpu.vendor_id()).map_err(err("MFTEnum2"))?;
-                let warm_candidate = fresh.first().ok_or("no second hardware H.264 MFT")?;
+                let fresh = h264_candidates(luid, warm_gpu.vendor_id());
+                let warm_candidate = fresh.first().ok_or("no second H.264 MFT")?;
                 let encoder = Encoder::create(warm_candidate, &warm_gpu, &warm_params)
                     .map_err(err("create keep-warm encoder"))?;
                 let (rx, events) = spawn_events(&encoder)?;

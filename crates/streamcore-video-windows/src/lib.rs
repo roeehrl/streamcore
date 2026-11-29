@@ -24,6 +24,8 @@
 //! - `win::encoder::MfEncoderFactory`: `EncoderFactory` and `StreamEncoder` over the Media
 //!   Foundation hardware H.264 MFT (`MFTEnum2` per adapter LUID, asynchronous events, low-latency
 //!   attributes), with Annex-B -> AVCC, avcC and the SPS VUI normaliser on the output thread;
+//!   where no hardware encoder configures, over Microsoft's software H.264 MFT, fed frames read
+//!   back from the GPU ([`software`]);
 //! - `win::probe::inputs_before_first_output`: the figure the encoder factory and the permit
 //!   target take, read from a short encoder session (`win::probe::run` is the bench's full
 //!   probe);
@@ -35,8 +37,8 @@
 //!
 //! The portable modules (statistics, the trace recorder, slot ids, the MFT bookkeeping, H.264
 //! helpers, the converter's crop maths, window capture's id and size rules, the power-throttling
-//! masks, the frame-counter barcode, the adapter policy and the report model) build and are
-//! tested on every platform.
+//! masks, the frame-counter barcode, the adapter policy, the software encoder's rules and the
+//! report model) build and are tested on every platform.
 
 pub mod barcode;
 pub mod cli;
@@ -47,6 +49,7 @@ pub mod mft;
 pub mod model;
 pub mod policy;
 pub mod slots;
+pub mod software;
 pub mod stats;
 pub mod trace;
 pub mod window;

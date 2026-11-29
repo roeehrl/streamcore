@@ -70,7 +70,7 @@ pub fn select(options: &Options, report: &AdapterReport) -> Result<(u64, OutputD
             let choice = crate::policy::choose(report, options.monitor)
                 .ok_or_else(|| format!("policy has no choice for monitor {}", options.monitor))?;
             u64::from_str_radix(&choice.encode_adapter, 16)
-                .map_err(|_| format!("policy chose no hardware encoder: {}", choice.reason))?
+                .map_err(|_| format!("policy chose no adapter: {}", choice.reason))?
         }
     };
     Ok((luid, output))

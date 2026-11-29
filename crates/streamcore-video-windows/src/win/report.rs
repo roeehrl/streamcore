@@ -4,7 +4,7 @@
 
 use super::os_build;
 use super::sys::d3d::{Gpu, enumerate_adapters};
-use super::sys::mf::{enumerate_h264, hardware_h264};
+use super::sys::mf::{hardware_h264, software_h264};
 use super::sys::vp::VideoProcessor;
 use crate::model::{AdapterInfo, AdapterReport, OutputInfo};
 use windows::Foundation::Metadata::ApiInformation;
@@ -80,9 +80,7 @@ pub fn build() -> AdapterReport {
         }
         report.adapters.push(info);
     }
-    report.software_encoders = enumerate_h264(false, None)
-        .map(|l| l.into_iter().map(|c| c.info).collect())
-        .unwrap_or_default();
+    report.software_encoders = software_h264().into_iter().map(|c| c.info).collect();
     report.policy = crate::policy::choose_all(&report);
     report
 }
@@ -147,18 +145,28 @@ pub fn print(r: &AdapterReport) {
     }
     println!();
     for e in &r.software_encoders {
-        println!("software encoder {} {}", e.codec, e.name);
+        println!(
+            "software encoder {} {}{}  (the last fallback, after every hardware encoder)",
+            e.codec,
+            e.name,
+            if e.direct {
+                "  (created from its class id: Media Foundation listed none)"
+            } else {
+                ""
+            }
+        );
     }
     for c in &r.policy {
         println!(
-            "policy: monitor {} -> option {:?}, capture on {}, encode on {} ({})",
+            "policy: monitor {} -> option {:?}, capture on {}, encode on {}{} ({})",
             c.monitor_index,
             c.option,
             c.capture_adapter,
-            if c.encode_adapter.is_empty() {
-                "software"
+            c.encode_adapter,
+            if c.option == crate::policy::HybridOption::Software {
+                " (software encoder)"
             } else {
-                &c.encode_adapter
+                ""
             },
             c.reason
         );

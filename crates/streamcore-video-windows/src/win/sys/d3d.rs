@@ -1,8 +1,12 @@
 //! DXGI adapter and output enumeration, the D3D11 device on a chosen adapter, NV12 textures, the
-//! convert fence, barcode readback and the WinRT interop for WGC.
+//! convert fence, barcode readback, whole-frame readback for the software encoder and the WinRT
+//! interop for WGC.
 
-use super::com::Event;
+use super::com::{Event, Wake, wait};
+use crate::software::{mapped_nv12_len, nv12_len, pack_nv12};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use windows::Graphics::Capture::GraphicsCaptureItem;
 use windows::Graphics::DirectX::Direct3D11::{IDirect3DDevice, IDirect3DSurface};
 use windows::Win32::Devices::Display::{
@@ -11,7 +15,7 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_ROTATION_ROTATE270, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
     GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
-use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, ERROR_SUCCESS};
 use windows::Win32::Foundation::{HMODULE, LUID};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -41,7 +45,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor,
     MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
 };
-use windows::core::{Interface, PCWSTR, Result};
+use windows::core::{Error, Interface, PCWSTR, Result};
 
 pub fn luid_to_u64(l: LUID) -> u64 {
     (u64::from(l.HighPart as u32) << 32) | u64::from(l.LowPart)
@@ -547,6 +551,197 @@ impl Readback {
             }
             Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => Ok(None),
             Err(e) => Err(e),
+        }
+    }
+}
+
+/// The most staging textures a [`FrameReadbacks`] creates: one per frame in flight (a stream has
+/// at most three) and one to spare.
+const MAX_FRAME_READBACKS: usize = 4;
+
+/// How long a read waits for the GPU to finish the copy before it maps anyway.
+const FRAME_COPY_WAIT_MS: u32 = 1000;
+
+/// Whole-frame readback for an encoder that takes its input in system memory: NV12 staging
+/// textures of one size, each filled by a GPU copy of a converted frame and then mapped.
+///
+/// Per frame that is one GPU copy (texture to staging texture, recorded on the immediate context
+/// after the convert that wrote the frame, so it runs after it) and one CPU copy out of the
+/// mapped texture ([`FrameCopy::read_into`], 1.5 bytes per pixel: about 3 MB at 1920x1080).
+pub struct FrameReadbacks {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    width: u32,
+    height: u32,
+    /// Staging textures no frame is in.
+    free: Mutex<Vec<ID3D11Texture2D>>,
+    made: AtomicUsize,
+    /// Signalled after each copy, so the reading thread waits for the GPU without holding the
+    /// device lock. `None` where the device has no fences: the read then waits inside `Map`.
+    fence: Option<Fence>,
+    next_value: AtomicU64,
+    /// The reading thread's wait handle (one read at a time).
+    event: Mutex<Option<Event>>,
+}
+
+impl FrameReadbacks {
+    pub fn new(gpu: &Gpu, width: u32, height: u32) -> Arc<Self> {
+        Arc::new(Self {
+            device: gpu.device.clone(),
+            context: gpu.context.clone(),
+            width,
+            height,
+            free: Mutex::default(),
+            made: AtomicUsize::new(0),
+            fence: Fence::new(gpu).ok(),
+            next_value: AtomicU64::new(1),
+            event: Mutex::new(Event::new().ok()),
+        })
+    }
+
+    fn staging(&self) -> Result<ID3D11Texture2D> {
+        let free = self.free.lock().unwrap_or_else(|p| p.into_inner()).pop();
+        if let Some(texture) = free {
+            return Ok(texture);
+        }
+        if self.made.fetch_add(1, Ordering::AcqRel) >= MAX_FRAME_READBACKS {
+            self.made.fetch_sub(1, Ordering::AcqRel);
+            return Err(Error::new(E_FAIL, "every readback texture is in use"));
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: self.width,
+            Height: self.height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut tex = None;
+        // SAFETY: valid device, descriptor and out pointer.
+        let made = unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut tex)) };
+        match made.and_then(|()| tex.ok_or_else(Error::empty)) {
+            Ok(texture) => Ok(texture),
+            Err(e) => {
+                self.made.fetch_sub(1, Ordering::AcqRel);
+                Err(e)
+            }
+        }
+    }
+
+    /// Records a copy of `src` (an NV12 texture of this size on this device) into a staging
+    /// texture and flushes, and returns at once: nothing here waits for the GPU. The copy is
+    /// queued behind whatever was recorded for `src` before, so it reads the finished frame.
+    pub fn copy(self: &Arc<Self>, src: &ID3D11Texture2D) -> Result<FrameCopy> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: valid texture; `desc` is a valid out pointer.
+        unsafe { src.GetDesc(&mut desc) };
+        if (desc.Width, desc.Height) != (self.width, self.height) || desc.Format != DXGI_FORMAT_NV12
+        {
+            return Err(Error::new(
+                E_INVALIDARG,
+                "the frame is not NV12 at the encoder's size",
+            ));
+        }
+        let staging = self.staging()?;
+        // SAFETY: both textures are on this device, with the same size, format and one
+        // subresource layout (checked above), which is what CopyResource requires.
+        unsafe { self.context.CopyResource(&staging, src) };
+        let value = self.fence.as_ref().and_then(|fence| {
+            let value = self.next_value.fetch_add(1, Ordering::Relaxed);
+            fence.signal(value).ok().map(|()| value)
+        });
+        // SAFETY: valid immediate context. Without the flush the copy could sit in the command
+        // buffer until the next frame's convert.
+        unsafe { self.context.Flush() };
+        Ok(FrameCopy {
+            pool: self.clone(),
+            staging: Some(staging),
+            value,
+        })
+    }
+
+    /// Bytes of one packed frame.
+    pub fn frame_len(&self) -> usize {
+        nv12_len(self.width, self.height)
+    }
+}
+
+/// One frame on its way to system memory. Dropping it gives the staging texture back.
+pub struct FrameCopy {
+    pool: Arc<FrameReadbacks>,
+    staging: Option<ID3D11Texture2D>,
+    /// The fence value that completes the copy, when the device has fences.
+    value: Option<u64>,
+}
+
+impl FrameCopy {
+    /// Waits for the copy, then packs the frame into `dst` (`frame_len` bytes: the luma plane and
+    /// the chroma plane with no row padding). Blocks until the GPU has finished the frame: call
+    /// it on a worker thread, never on a stream executor.
+    pub fn read_into(&self, dst: &mut [u8]) -> Result<()> {
+        let pool = &*self.pool;
+        let staging = self.staging.as_ref().ok_or_else(Error::empty)?;
+        // Wait on the fence first: `Map` would wait too, but holding the device lock, which the
+        // executor needs to record the next convert.
+        if let (Some(fence), Some(value)) = (&pool.fence, self.value) {
+            let event = pool.event.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(event) = event.as_ref()
+                && fence.completed() < value
+                && fence.notify(value, event).is_ok()
+            {
+                // Bounded: a lost device must not wedge the thread (`Map` then reports it).
+                while fence.completed() < value {
+                    if wait(&[event.raw()], FRAME_COPY_WAIT_MS) == Wake::Timeout {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: valid staging texture with CPU read access; `mapped` is a valid out pointer.
+        // Without the flag `Map` returns once the copy into the texture has finished.
+        unsafe {
+            pool.context
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?
+        };
+        let pitch = mapped.RowPitch as usize;
+        let len = mapped_nv12_len(pitch, pool.width, pool.height);
+        let packed = !mapped.pData.is_null() && pitch >= pool.width as usize && {
+            // SAFETY: Map succeeded, so pData points at the mapped NV12 texture: `height` luma
+            // rows and then `height / 2` chroma rows, `RowPitch` bytes apart and at least
+            // `width` bytes long each, which is the `len` bytes read here. The slice is used
+            // only before Unmap.
+            let src = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), len) };
+            pack_nv12(src, pitch, pool.width, pool.height, dst)
+        };
+        // SAFETY: balances the successful Map.
+        unsafe { pool.context.Unmap(staging, 0) };
+        if packed {
+            Ok(())
+        } else {
+            Err(Error::new(
+                E_FAIL,
+                "the mapped frame has an unexpected layout",
+            ))
+        }
+    }
+}
+
+impl Drop for FrameCopy {
+    fn drop(&mut self) {
+        if let Some(staging) = self.staging.take() {
+            self.pool
+                .free
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(staging);
         }
     }
 }

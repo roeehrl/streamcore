@@ -31,7 +31,8 @@ pub struct EncoderInfo {
     pub hardware: bool,
     pub vendor_id: Option<String>,
     /// Created from its registration (`CoCreateInstance`) because Media Foundation's
-    /// enumeration listed no hardware encoder for the adapter.
+    /// enumeration listed no hardware encoder for the adapter (or, for the software encoder,
+    /// none at all).
     #[serde(default)]
     pub direct: bool,
 }
@@ -61,7 +62,8 @@ pub struct AdapterReport {
     pub wgc_supported: bool,
     pub min_update_interval_present: bool,
     pub adapters: Vec<AdapterInfo>,
-    /// Software (synchronous) H.264 encoder MFTs.
+    /// Software (synchronous) H.264 encoder MFTs: the last fallback, after every adapter's
+    /// hardware encoders.
     pub software_encoders: Vec<EncoderInfo>,
     /// What `policy::choose` picks for each output.
     pub policy: Vec<crate::policy::Choice>,

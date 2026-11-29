@@ -1,6 +1,7 @@
 //! `EncoderFactory` and `StreamEncoder` over the Media Foundation hardware H.264 MFT (design doc
 //! 4.2): `MFTEnum2` scoped to the stream's adapter LUID, the MFT given the stream's D3D11 device,
-//! low-latency CBR with every setting read back, fed only on `METransformNeedInput`.
+//! low-latency CBR with every setting read back, fed only on `METransformNeedInput`. The software
+//! H.264 MFT is the last candidate, for a computer with no hardware encoder that configures.
 //!
 //! Threads. `create` runs on the executor's bounded helper thread (MFT activation can block).
 //! `submit`, `set_rate` and `invalidate` run on the executor. Each session has an event thread
@@ -26,6 +27,15 @@
 //! Fencing. `submit` makes the device wait (on the GPU) for the converter's fence value before
 //! `ProcessInput`, so the MFT never reads a half-written NV12 texture; the MFT uses the stream's
 //! device through its DXGI device manager, so the wait orders its reads.
+//!
+//! The software encoder. When no hardware encoder configures, the session is Microsoft's
+//! software H.264 MFT (`crate::software`), a synchronous MFT that takes NV12 in system memory.
+//! Everything above holds for it, with the event thread as its only caller: `submit` records a
+//! GPU copy of the converted frame into a staging texture (no wait) and queues the input; the
+//! event thread waits for that copy, packs the frame into a memory buffer (the one CPU copy),
+//! encodes it, and reports the output and then `NeedInput`. Keyframe requests, bitrates and
+//! the flush travel the same queue. One frame is in the encoder at a time, so the time from
+//! `submit` to the output (H3 to H4) is readback and encode together.
 
 use super::surfaces::Surfaces;
 use super::sys::com::{Apartment, now_ns};
@@ -36,6 +46,7 @@ use crate::h264::annexb::{avcc_config, split_access_unit};
 use crate::h264::sps::{self, Colour, Sps};
 use crate::mft::{Accept, MftBook, failure_report, permit_target};
 use crate::model::EncoderSetup;
+use crate::software;
 use crate::trace::Recorder;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -171,32 +182,54 @@ impl MfEncoderFactory {
 }
 
 impl EncoderFactory for MfEncoderFactory {
+    /// The encoders `create` tries, in its order: the adapter's hardware encoders, then the
+    /// software encoder (`hardware: false`, with the ceiling a host should plan within:
+    /// `software::MAX_WIDTH` x `MAX_HEIGHT` at `MAX_FPS`). `low_latency_rate_control` is
+    /// `Confirmed` for an encoder whose last session here read low-latency mode back, and
+    /// `Requested` until one has. LTR, temporal layers and intra refresh are not used by this
+    /// backend on either tier: `Unsupported`.
     fn probe(&self, adapter: Option<u64>) -> Vec<EncoderCaps> {
         if adapter.is_some_and(|l| l != self.gpu.luid) {
             return Vec::new();
         }
         let _apartment = Apartment::mta();
         let min = self.min_inputs_before_output.unwrap_or(1);
-        mf::hardware_h264(self.gpu.luid, self.gpu.vendor_id())
-            .unwrap_or_default()
+        let last = lock(&self.stats).setup.clone();
+        mf::h264_candidates(self.gpu.luid, self.gpu.vendor_id())
             .into_iter()
-            .map(|c| EncoderCaps {
-                codec: Codec::H264,
-                name: c.info.name,
-                hardware: true,
-                ltr: FeatureSupport::Unsupported,
-                temporal_layers: FeatureSupport::Unsupported,
-                intra_refresh: FeatureSupport::Unsupported,
-                low_latency_rate_control: FeatureSupport::Requested,
-                max_width: 4096,
-                max_height: 4096,
-                max_fps: 120,
-                inputs: vec![PixelFormat::Nv12],
-                force_idr: true,
-                dynamic_rate: true,
-                min_inputs_before_output: u8::try_from(min).unwrap_or(u8::MAX),
-                vui_checked: true,
-                max_frame_qp: false,
+            .map(|c| {
+                let confirmed = last.as_ref().is_some_and(|s| {
+                    s.name == c.info.name
+                        && s.hardware == c.info.hardware
+                        && s.low_latency_confirmed
+                });
+                let (max_width, max_height, max_fps) = if c.info.hardware {
+                    (4096, 4096, 120)
+                } else {
+                    (software::MAX_WIDTH, software::MAX_HEIGHT, software::MAX_FPS)
+                };
+                EncoderCaps {
+                    codec: Codec::H264,
+                    name: c.info.name,
+                    hardware: c.info.hardware,
+                    ltr: FeatureSupport::Unsupported,
+                    temporal_layers: FeatureSupport::Unsupported,
+                    intra_refresh: FeatureSupport::Unsupported,
+                    low_latency_rate_control: if confirmed {
+                        FeatureSupport::Confirmed
+                    } else {
+                        FeatureSupport::Requested
+                    },
+                    max_width,
+                    max_height,
+                    max_fps,
+                    inputs: vec![PixelFormat::Nv12],
+                    force_idr: true,
+                    dynamic_rate: true,
+                    min_inputs_before_output: u8::try_from(min).unwrap_or(u8::MAX),
+                    vui_checked: true,
+                    max_frame_qp: false,
+                }
             })
             .collect()
     }
@@ -214,8 +247,8 @@ impl EncoderFactory for MfEncoderFactory {
         }
         // The executor's helper thread: join the process MTA for the MFT's lifetime calls.
         let _apartment = Apartment::mta().map_err(|_| MediaError::Internal)?;
-        let candidates = mf::hardware_h264(self.gpu.luid, self.gpu.vendor_id())
-            .map_err(|_| MediaError::Unsupported)?;
+        // Hardware encoders first, the software encoder last.
+        let candidates = mf::h264_candidates(self.gpu.luid, self.gpu.vendor_id());
         if candidates.is_empty() {
             return Err(MediaError::Unsupported);
         }
@@ -229,7 +262,8 @@ impl EncoderFactory for MfEncoderFactory {
             rate_control,
             max_bitrate: peak.map(|k| (f64::from(bitrate) * k).min(f64::from(u32::MAX)) as u32),
         };
-        // The first that configures: a directly created candidate may not take NV12 -> H.264.
+        // The first that configures: a directly created candidate may not take NV12 -> H.264,
+        // and a computer whose hardware encoders all fail still has the software one.
         let encoder = candidates
             .iter()
             .find_map(
@@ -555,6 +589,7 @@ fn event_main(inner: &Inner, pump: &mf::EventPump) {
             MfEvent::NeedInput => inner.on_need_input(),
             MfEvent::Output(o) => inner.on_output(o),
             MfEvent::DrainComplete | MfEvent::NoOutput | MfEvent::Other(_) => {}
+            MfEvent::Note(note) => inner.record_error(note),
             MfEvent::Failed(f) => {
                 inner.fail(f);
                 break;
@@ -664,7 +699,9 @@ impl StreamEncoder for MfEncoder {
             };
         }
         let time = ns_to_hundred_ns(opts.pts_ns);
-        let sample = match Encoder::sample(&texture, time, inner.duration_100ns) {
+        // A hardware encoder's sample wraps the texture; the software encoder's records a copy
+        // of it for the event thread to read back. Neither waits.
+        let sample = match inner.encoder.sample(&texture, time, inner.duration_100ns) {
             Ok(s) => s,
             Err(_) => {
                 return SubmitResult::Failed {
