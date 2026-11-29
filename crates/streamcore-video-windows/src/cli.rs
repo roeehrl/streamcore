@@ -1,12 +1,15 @@
 //! Command line of `streamcore-video-windows-bench`.
 
+use crate::software::EncoderChoice;
+
 pub const USAGE: &str = "\
 usage: streamcore-video-windows-bench COMMAND [options]
 
 commands:
   report                adapters, outputs, encoder MFTs per adapter, WGC support, the adapter policy
-  probe                 create the hardware H.264 MFT on the chosen adapter and measure
-                        min_inputs_before_output and one-in-flight encode time
+  probe                 create the H.264 MFT a stream would get on the chosen adapter (hardware,
+                        else software) and measure min_inputs_before_output and one-in-flight
+                        encode time
   bench                 capture -> convert -> encode through a StreamController for --seconds
   encoders              diagnostics: the registered video encoders, what each Media Foundation
                         enumeration returns (with and without the hardware, adapter and
@@ -48,6 +51,12 @@ options:
                              with --pace MS scrolls a screen's worth of new detail every MS ms
   --direct-mft               create the hardware encoder from its registration, as when Media
                              Foundation lists none (tests that fallback on any PC)
+  --encoder auto|hardware|software
+                             which encoders may be used: hardware first and the software H.264
+                             encoder as the last fallback (default, as streams do), hardware only,
+                             or the software encoder only (measures that fallback on any PC; it is
+                             planned for at most 1920x1080 at 30 fps, and takes peak-constrained
+                             VBR at 2 x the mean where --rate-control is vbr)
   --json PATH                also write the report as JSON
 ";
 
@@ -119,6 +128,8 @@ pub struct Options {
     pub warm_session: Option<Size>,
     /// `--direct-mft`: skip enumeration and create the registered hardware encoder directly.
     pub direct_mft: bool,
+    /// `--encoder`: the encoders a run may use.
+    pub encoder: EncoderChoice,
     pub json: Option<String>,
 }
 
@@ -149,6 +160,7 @@ impl Options {
             text_content: false,
             warm_session: None,
             direct_mft: false,
+            encoder: EncoderChoice::Auto,
             json: None,
         }
     }
@@ -335,6 +347,14 @@ pub fn parse(args: Vec<String>) -> Result<Options, String> {
                 }
             }
             "--direct-mft" => o.direct_mft = true,
+            "--encoder" => {
+                o.encoder = match it.next().as_deref() {
+                    Some("auto") => EncoderChoice::Auto,
+                    Some("hardware") => EncoderChoice::Hardware,
+                    Some("software") => EncoderChoice::Software,
+                    other => return Err(format!("--encoder: bad value {other:?}")),
+                }
+            }
             "--json" => o.json = Some(it.next().ok_or("--json needs a path")?),
             other => return Err(format!("unknown option {other}")),
         }
@@ -406,6 +426,23 @@ mod tests {
         ] {
             assert!(parse(args(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn encoder() {
+        assert_eq!(parse(args("bench")).unwrap().encoder, EncoderChoice::Auto);
+        for (value, choice) in [
+            ("auto", EncoderChoice::Auto),
+            ("hardware", EncoderChoice::Hardware),
+            ("software", EncoderChoice::Software),
+        ] {
+            for command in ["bench", "probe"] {
+                let o = parse(args(&format!("{command} --encoder {value}"))).unwrap();
+                assert_eq!(o.encoder, choice, "{command} {value}");
+            }
+        }
+        assert!(parse(args("bench --encoder cpu")).is_err());
+        assert!(parse(args("bench --encoder")).is_err());
     }
 
     #[test]

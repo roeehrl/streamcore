@@ -287,7 +287,7 @@ pub fn run(
             bitrate_bps: bitrate,
             convert: ConvertPath::Convert,
             encoder_input: PixelFormat::Nv12,
-            encoder: "Media Foundation hardware H.264".into(),
+            encoder: "Media Foundation H.264".into(),
             color_out: mapping.map(SDR_DESKTOP, PixelFormat::Bgra, PixelFormat::Nv12),
             color_mapping: mapping,
             extensions: Vec::new(),
@@ -412,6 +412,10 @@ pub fn run(
     }
     let session = factory.stats();
     errors.extend(session.errors.iter().cloned());
+    // How the session was set up: which tier it is, and anything the encoder refused.
+    if let Some(setup) = &session.setup {
+        notes.extend(setup.notes.iter().map(|n| format!("encoder: {n}")));
+    }
     if session.busy > 0 || session.held > 0 {
         notes.push(format!(
             "encoder inputs held for NeedInput {}, refused busy {}",
