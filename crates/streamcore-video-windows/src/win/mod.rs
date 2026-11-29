@@ -107,6 +107,10 @@ pub fn run(options: &Options) -> Result<(), Error> {
     let _mf = sys::com::MediaFoundation::start().map_err(err("MFStartup"))?;
     sys::mf::force_direct(options.direct_mft);
     sys::mf::force_encoder(options.encoder);
+    sys::mf::ask_low_latency(options.low_latency);
+    if let Some((code, rounds)) = options.fail_hardware {
+        sys::mf::fail_hardware(code, rounds);
+    }
     let adapters = report::build();
     // Runs measure a lit screen: the display going to sleep mid-run changes what they measure.
     let _awake = sys::com::DisplayAwake::acquire();
@@ -143,6 +147,10 @@ pub fn run(options: &Options) -> Result<(), Error> {
                 options.rate_control,
                 options.peak(),
                 gap,
+                probe::Steps {
+                    set_rate: options.set_rate,
+                    drain: options.drain,
+                },
             )?;
             p.timer = timer_report(options.timer_period);
             probe::print(&p);

@@ -152,6 +152,33 @@ pub struct ProbeReport {
     pub errors: Vec<String>,
     /// The 1 ms timer period was requested, and what was applied.
     pub timer: TimerReport,
+    /// `--set-rate`: the bitrate changed on the running session after the timed frames.
+    #[serde(default)]
+    pub rate_change: Option<RateChange>,
+    /// Average access-unit size of the timed frames, and of the frames after the change.
+    #[serde(default)]
+    pub bytes_avg_before_rate_change: Option<usize>,
+    #[serde(default)]
+    pub bytes_avg_after_rate_change: Option<usize>,
+    /// Keyframes among the timed frames (the first frame, before them, is one).
+    #[serde(default)]
+    pub timed_keyframes: Option<u64>,
+    /// `--drain`: frames fed and then drained.
+    #[serde(default)]
+    pub drain: Option<DrainReport>,
+}
+
+/// `probe --drain`: inputs fed back to back without waiting for output, then a drain.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DrainReport {
+    pub inputs: u64,
+    /// Outputs that came before the drain was asked for, and after it.
+    pub outputs_before: u64,
+    pub outputs_after: u64,
+    /// The drain's completion was reported (`DrainComplete`).
+    pub complete: bool,
+    /// From the drain request to its completion.
+    pub ms: Option<f64>,
 }
 
 /// The 1 ms timer period (`--timer-period`): requested, `timeBeginPeriod(1)` accepted, and the

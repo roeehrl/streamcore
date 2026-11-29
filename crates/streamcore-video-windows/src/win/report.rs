@@ -142,6 +142,23 @@ pub fn print(r: &AdapterReport) {
         if let Some(e) = &a.encoder_enum_error {
             println!("  encoder enumeration error: {e}");
         }
+        // As `EncoderFactory::probe` lists them: a create uses the first that configures, the
+        // next hardware one when it fails, and software only for a stated reason.
+        let order: Vec<String> = a
+            .encoders
+            .iter()
+            .chain(&r.software_encoders)
+            .enumerate()
+            .map(|(i, e)| {
+                let tier = if e.hardware { "hardware" } else { "software" };
+                format!("{} {} ({tier})", i + 1, e.name)
+            })
+            .collect();
+        println!(
+            "  create order: {}; software only when no hardware encoder is listed, every one \
+             refuses the stream, or one fails to start twice",
+            order.join(", ")
+        );
     }
     println!();
     for e in &r.software_encoders {
@@ -150,7 +167,7 @@ pub fn print(r: &AdapterReport) {
             e.codec,
             e.name,
             if e.direct {
-                "  (created from its class id: Media Foundation listed none)"
+                "  (created from its class id: Media Foundation did not list it)"
             } else {
                 ""
             }

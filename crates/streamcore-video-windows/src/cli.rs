@@ -57,6 +57,15 @@ options:
                              or the software encoder only (measures that fallback on any PC; it is
                              planned for at most 1920x1080 at 30 fps, and takes peak-constrained
                              VBR at 2 x the mean where --rate-control is vbr)
+  --set-rate BPS             probe: after the timed frames, change the bitrate once (the peak
+                             moves with the mean), print both as read back, and encode more frames
+  --drain                    probe: last, feed frames back to back and drain the encoder
+  --low-latency on|off       ask encoders for low-latency mode (default on; off exercises an
+                             encoder that holds frames back, and the software encoder's drain)
+  --fail-hardware HRESULT[:N]
+                             test: every hardware encoder create fails with HRESULT (hex) instead,
+                             in the first N create rounds (default every round; a create that
+                             retries uses two, and the bench's probe creates once before the stream)
   --json PATH                also write the report as JSON
 ";
 
@@ -130,6 +139,14 @@ pub struct Options {
     pub direct_mft: bool,
     /// `--encoder`: the encoders a run may use.
     pub encoder: EncoderChoice,
+    /// `--set-rate`: the probe's one bitrate change.
+    pub set_rate: Option<u64>,
+    /// `--drain`: the probe's drain step.
+    pub drain: bool,
+    /// `--low-latency`: ask encoders for low-latency mode.
+    pub low_latency: bool,
+    /// `--fail-hardware`: the injected `HRESULT` and the rounds it applies to (`None`: all).
+    pub fail_hardware: Option<(u32, Option<u32>)>,
     pub json: Option<String>,
 }
 
@@ -161,6 +178,10 @@ impl Options {
             warm_session: None,
             direct_mft: false,
             encoder: EncoderChoice::Auto,
+            set_rate: None,
+            drain: false,
+            low_latency: true,
+            fail_hardware: None,
             json: None,
         }
     }
@@ -176,6 +197,17 @@ impl Options {
             (u64::from(width) * u64::from(height) * u64::from(self.fps) / 10).max(500_000)
         })
     }
+}
+
+/// `--fail-hardware`'s value: `HRESULT` in hex (with or without `0x`), then `:N` rounds.
+fn fail_hardware(v: &str) -> Option<(u32, Option<u32>)> {
+    let (code, rounds) = match v.split_once(':') {
+        Some((code, rounds)) => (code, Some(rounds.parse().ok().filter(|&n: &u32| n > 0)?)),
+        None => (v, None),
+    };
+    let hex = code.trim_start_matches("0x").trim_start_matches("0X");
+    let code = u32::from_str_radix(hex, 16).ok().filter(|&c| c != 0)?;
+    Some((code, rounds))
 }
 
 fn num<T: std::str::FromStr>(flag: &str, v: Option<String>) -> Result<T, String> {
@@ -355,6 +387,26 @@ pub fn parse(args: Vec<String>) -> Result<Options, String> {
                     other => return Err(format!("--encoder: bad value {other:?}")),
                 }
             }
+            "--set-rate" => {
+                let bps: u64 = num("--set-rate", it.next())?;
+                if bps == 0 {
+                    return Err("--set-rate must be > 0".into());
+                }
+                o.set_rate = Some(bps);
+            }
+            "--drain" => o.drain = true,
+            "--low-latency" => {
+                o.low_latency = match it.next().as_deref() {
+                    Some("on") => true,
+                    Some("off") => false,
+                    other => return Err(format!("--low-latency: bad value {other:?}")),
+                }
+            }
+            "--fail-hardware" => {
+                let v = it.next().ok_or("--fail-hardware needs a value")?;
+                o.fail_hardware =
+                    Some(fail_hardware(&v).ok_or(format!("--fail-hardware: bad value {v}"))?);
+            }
             "--json" => o.json = Some(it.next().ok_or("--json needs a path")?),
             other => return Err(format!("unknown option {other}")),
         }
@@ -443,6 +495,39 @@ mod tests {
         }
         assert!(parse(args("bench --encoder cpu")).is_err());
         assert!(parse(args("bench --encoder")).is_err());
+    }
+
+    #[test]
+    fn probe_steps_and_test_hooks() {
+        let o = parse(args("probe")).unwrap();
+        assert_eq!(
+            (o.set_rate, o.drain, o.low_latency, o.fail_hardware),
+            (None, false, true, None)
+        );
+        let o = parse(args(
+            "probe --set-rate 2000000 --drain --low-latency off --fail-hardware 0x80004005:2",
+        ))
+        .unwrap();
+        assert_eq!(o.set_rate, Some(2_000_000));
+        assert!(o.drain && !o.low_latency);
+        assert_eq!(o.fail_hardware, Some((0x8000_4005, Some(2))));
+        assert_eq!(
+            parse(args("bench --fail-hardware C00D36B4"))
+                .unwrap()
+                .fail_hardware,
+            Some((0xC00D_36B4, None))
+        );
+        for bad in [
+            "probe --set-rate 0",
+            "probe --set-rate",
+            "probe --low-latency maybe",
+            "probe --fail-hardware 0",
+            "probe --fail-hardware 0x80004005:0",
+            "probe --fail-hardware nothex",
+            "probe --fail-hardware",
+        ] {
+            assert!(parse(args(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]
