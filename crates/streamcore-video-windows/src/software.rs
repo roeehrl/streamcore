@@ -7,6 +7,8 @@
 //! takes NV12 in system memory. Every frame costs a GPU-to-CPU readback and a CPU encode, so a
 //! host that gets it (`EncoderCaps::hardware == false`) plans a smaller, slower stream.
 
+use serde::{Deserialize, Serialize};
+
 /// Which encoders a session may use. A stream uses [`EncoderChoice::Auto`]; the others are the
 /// bench's `--encoder`, to measure one tier on a computer that has both.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,8 +53,10 @@ pub const MAX_WIDTH: u32 = 1920;
 pub const MAX_HEIGHT: u32 = 1080;
 pub const MAX_FPS: u32 = 30;
 
-/// Whether a session asks for more than the advertised ceiling: more pixels per second than
-/// 1920x1080 at 30 (either orientation), or a higher frame rate.
+/// Whether a session asks for more than the advertised ceiling. The design's "≤ 1080p30" is read
+/// as two bounds, each on its own, as a host applies `EncoderCaps`: a picture of at most
+/// 1920x1080 pixels (in either orientation) and at most 30 frames per second. A smaller picture
+/// does not buy a higher rate: 1280x720 at 60 is above the ceiling.
 pub fn above_ceiling(width: u32, height: u32, fps: u32) -> bool {
     u64::from(width) * u64::from(height) > u64::from(MAX_WIDTH) * u64::from(MAX_HEIGHT)
         || fps > MAX_FPS
@@ -104,6 +108,186 @@ pub fn rate_control(mode: u32, bitrate: u32, max_bitrate: Option<u32>) -> (u32, 
     }
 }
 
+/// The peak bitrate that goes with a new mean, for a session created with `first_mean` and
+/// `first_peak`: the same multiple of the mean, so the burst bound follows the rate up and down.
+pub fn scaled_peak(mean: u32, first_mean: u32, first_peak: u32) -> u32 {
+    if first_mean == 0 {
+        return first_peak.max(mean);
+    }
+    let peak = u64::from(mean) * u64::from(first_peak) / u64::from(first_mean);
+    // A peak is never below its mean.
+    u32::try_from(peak).unwrap_or(u32::MAX).max(mean)
+}
+
+/// Whether, going from `old_mean` to `new_mean`, the peak is set before the mean: when the rate
+/// rises, so the mean never passes the peak; when it falls the mean goes first, for the same
+/// reason. Either way the pair the encoder holds is valid after each of the two steps.
+pub fn peak_before_mean(old_mean: u32, new_mean: u32) -> bool {
+    new_mean > old_mean
+}
+
+/// Why a hardware encoder was not created, from the `HRESULT` of the failed call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HardwareFailure {
+    /// The encoder cannot do this stream at all: not implemented, not registered, or it refused
+    /// the types (H.264 at this size and rate from NV12). Trying again changes nothing.
+    NotAvailable,
+    /// The GPU device was removed, reset or hung: no encoder of any kind helps until the
+    /// device is rebuilt.
+    DeviceLost,
+    /// Anything else: an encoder that exists failed to start (out of memory, a session limit
+    /// while an earlier session is still closing, a driver error). It may work a moment later.
+    Transient,
+}
+
+/// `HRESULT`s that mean "this encoder cannot do it": `E_NOTIMPL`, `E_NOINTERFACE`,
+/// `E_INVALIDARG`, `CLASS_E_CLASSNOTAVAILABLE`, `REGDB_E_CLASSNOTREG`, `ERROR_NOT_SUPPORTED`,
+/// `DXGI_ERROR_UNSUPPORTED`, and Media Foundation's `MF_E_INVALIDMEDIATYPE`,
+/// `MF_E_NO_MORE_TYPES`, `MF_E_UNSUPPORTED_SERVICE`, `MF_E_INVALIDTYPE`, `MF_E_NOT_FOUND`,
+/// `MF_E_NOT_AVAILABLE`, `MF_E_ATTRIBUTENOTFOUND`, `MF_E_UNSUPPORTED_FORMAT`,
+/// `MF_E_TOPO_CODEC_NOT_FOUND`, `MF_E_TRANSFORM_TYPE_NOT_SET` and `MF_E_UNSUPPORTED_D3D_TYPE`.
+const NOT_AVAILABLE: [u32; 18] = [
+    0x8000_4001,
+    0x8000_4002,
+    0x8007_0057,
+    0x8004_0111,
+    0x8004_0154,
+    0x8007_0032,
+    0x887A_0004,
+    0xC00D_36B4,
+    0xC00D_36B9,
+    0xC00D_36BA,
+    0xC00D_36BD,
+    0xC00D_36D5,
+    0xC00D_36D6,
+    0xC00D_36E6,
+    0xC00D_3E98,
+    0xC00D_5212,
+    0xC00D_6D60,
+    0xC00D_6D76,
+];
+
+/// `DXGI_ERROR_DEVICE_HUNG`, `_REMOVED`, `_RESET` and `D3DDDIERR_DEVICEREMOVED`.
+const DEVICE_LOST: [u32; 4] = [0x887A_0006, 0x887A_0005, 0x887A_0007, 0x8876_0870];
+
+const fn listed(codes: &[u32], hresult: u32) -> bool {
+    let mut i = 0;
+    while i < codes.len() {
+        if codes[i] == hresult {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether `hresult` is one of the "this encoder cannot do it" codes.
+pub const fn is_not_available_code(hresult: u32) -> bool {
+    listed(&NOT_AVAILABLE, hresult)
+}
+
+/// Whether `hresult` is one of the "the device is gone" codes.
+pub const fn is_device_lost_code(hresult: u32) -> bool {
+    listed(&DEVICE_LOST, hresult)
+}
+
+/// The kind of failure an `HRESULT` from creating or configuring a hardware encoder is. A code
+/// that is not known to mean "cannot" counts as transient, so a failure never moves a stream to
+/// the CPU for good by mistake.
+pub fn classify_hardware_error(hresult: u32) -> HardwareFailure {
+    if is_device_lost_code(hresult) {
+        HardwareFailure::DeviceLost
+    } else if is_not_available_code(hresult) {
+        HardwareFailure::NotAvailable
+    } else {
+        HardwareFailure::Transient
+    }
+}
+
+/// Why a session is on the software encoder: what became of the hardware encoders. Reported in
+/// the session's `EncoderSetup::hardware_skipped`, for a host to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HardwareSkip {
+    /// Hardware encoders were left out on purpose ([`EncoderChoice::Software`]).
+    Forced,
+    /// The adapter has no hardware H.264 encoder: none listed, none registered.
+    NoneListed,
+    /// Every hardware encoder said it cannot do this stream ([`HardwareFailure::NotAvailable`]).
+    NotAvailable,
+    /// A hardware encoder that exists failed to start, and failed again when tried once more
+    /// after the sessions still closing had been waited for. The software session is then a
+    /// stopgap: it ends itself after [`hardware_retry_delay`], so the stream's rebuild tries
+    /// hardware first again.
+    Failed,
+}
+
+impl HardwareSkip {
+    /// The reason in words, for a note.
+    pub fn reason(self) -> &'static str {
+        match self {
+            HardwareSkip::Forced => "hardware encoders were left out on request",
+            HardwareSkip::NoneListed => "the adapter has no hardware H.264 encoder",
+            HardwareSkip::NotAvailable => "every hardware encoder refused this stream's format",
+            HardwareSkip::Failed => {
+                "a hardware encoder failed to start, twice: a stopgap that ends itself so that \
+                 hardware is tried again"
+            }
+        }
+    }
+}
+
+/// The first wait before a stopgap software session ([`HardwareSkip::Failed`]) ends itself so
+/// the stream rebuilds it and tries hardware again; each stopgap in a row waits twice as long,
+/// up to [`MAX_HARDWARE_RETRY_SECS`].
+pub const FIRST_HARDWARE_RETRY_SECS: u64 = 15;
+pub const MAX_HARDWARE_RETRY_SECS: u64 = 240;
+
+/// How long the stopgap session that follows `stopgaps` earlier ones in a row (0 for the first)
+/// runs before it ends itself. Never shorter than the first wait, which is longer than the
+/// stream's window for counting rebuilds (more than three in 10 s fail the stream), so these
+/// retries alone can never fail a stream.
+pub fn hardware_retry_delay(stopgaps: u32) -> std::time::Duration {
+    let secs = FIRST_HARDWARE_RETRY_SECS
+        .checked_shl(stopgaps.min(16))
+        .unwrap_or(MAX_HARDWARE_RETRY_SECS)
+        .min(MAX_HARDWARE_RETRY_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
+/// What follows the hardware encoders all failing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterHardware {
+    /// The software encoder, for this reason.
+    Software(HardwareSkip),
+    /// A failure that may pass: wait for the sessions still closing and try hardware once more.
+    RetryHardware,
+    /// The device is gone: report that, and create nothing.
+    DeviceLost,
+}
+
+/// Decides what follows from the `HRESULT`s of every hardware attempt of one round (the
+/// enumeration's, if it failed, and each candidate's), none of which gave an encoder.
+/// `retried`: this was the second round.
+///
+/// No failure at all means no candidate. Only "cannot" answers mean hardware is not available,
+/// and the software encoder is used at once. A lost device is reported as it is. Anything else
+/// is tried once more, and only if that fails too does the software encoder step in, so a host
+/// is not left without a picture.
+pub fn after_hardware(hresults: &[u32], retried: bool) -> AfterHardware {
+    let kinds = || hresults.iter().map(|code| classify_hardware_error(*code));
+    if hresults.is_empty() {
+        AfterHardware::Software(HardwareSkip::NoneListed)
+    } else if kinds().any(|kind| kind == HardwareFailure::DeviceLost) {
+        AfterHardware::DeviceLost
+    } else if kinds().all(|kind| kind == HardwareFailure::NotAvailable) {
+        AfterHardware::Software(HardwareSkip::NotAvailable)
+    } else if retried {
+        AfterHardware::Software(HardwareSkip::Failed)
+    } else {
+        AfterHardware::RetryHardware
+    }
+}
+
 /// Bytes of an NV12 picture with no padding: the luma plane, then the interleaved chroma plane.
 pub fn nv12_len(width: u32, height: u32) -> usize {
     (width as usize) * (height as usize) * 3 / 2
@@ -146,6 +330,141 @@ pub fn pack_nv12(src: &[u8], pitch: usize, width: u32, height: u32, dst: &mut [u
 mod tests {
     use super::*;
 
+    const E_NOTIMPL: u32 = 0x8000_4001;
+    const E_FAIL: u32 = 0x8000_4005;
+    const E_OUTOFMEMORY: u32 = 0x8007_000E;
+    const MF_E_INVALIDMEDIATYPE: u32 = 0xC00D_36B4;
+    const MF_E_HW_MFT_FAILED_START_STREAMING: u32 = 0xC00D_3704;
+    const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
+
+    #[test]
+    fn hardware_errors_are_told_apart() {
+        use HardwareFailure::{DeviceLost, NotAvailable, Transient};
+        // "Cannot": not implemented, no such interface or class, the types refused.
+        for code in [
+            E_NOTIMPL,
+            0x8000_4002,
+            0x8007_0057,
+            0x8004_0154,
+            MF_E_INVALIDMEDIATYPE,
+            0xC00D_36B9,
+            0xC00D_5212,
+            0xC00D_6D76,
+        ] {
+            assert_eq!(classify_hardware_error(code), NotAvailable, "{code:#x}");
+        }
+        // The device is gone.
+        for code in [
+            0x887A_0006,
+            DXGI_ERROR_DEVICE_REMOVED,
+            0x887A_0007,
+            0x8876_0870,
+        ] {
+            assert_eq!(classify_hardware_error(code), DeviceLost, "{code:#x}");
+        }
+        // An encoder that exists failed: a generic failure, memory, a driver's start-up error,
+        // access denied, and any code nobody listed.
+        for code in [
+            E_FAIL,
+            E_OUTOFMEMORY,
+            MF_E_HW_MFT_FAILED_START_STREAMING,
+            0x8007_0005,
+            0xC00D_36BB,
+            0xDEAD_BEEF,
+        ] {
+            assert_eq!(classify_hardware_error(code), Transient, "{code:#x}");
+        }
+    }
+
+    #[test]
+    fn software_follows_only_what_hardware_cannot_do() {
+        use AfterHardware::{DeviceLost, RetryHardware, Software};
+        // No hardware encoder at all, or only refusals: software at once, with the reason.
+        assert_eq!(
+            after_hardware(&[], false),
+            Software(HardwareSkip::NoneListed)
+        );
+        assert_eq!(
+            after_hardware(&[E_NOTIMPL, MF_E_INVALIDMEDIATYPE], false),
+            Software(HardwareSkip::NotAvailable)
+        );
+        // A failure that may pass is tried again first, also beside a refusal.
+        assert_eq!(after_hardware(&[E_FAIL], false), RetryHardware);
+        assert_eq!(
+            after_hardware(&[E_NOTIMPL, MF_E_HW_MFT_FAILED_START_STREAMING], false),
+            RetryHardware
+        );
+        // It failed again: software, marked as a stopgap, so no host is left without a picture.
+        assert_eq!(
+            after_hardware(&[E_OUTOFMEMORY], true),
+            Software(HardwareSkip::Failed)
+        );
+        // The second round can also settle it the other way.
+        assert_eq!(
+            after_hardware(&[E_NOTIMPL], true),
+            Software(HardwareSkip::NotAvailable)
+        );
+        // A lost device is never answered with another encoder.
+        for retried in [false, true] {
+            assert_eq!(
+                after_hardware(&[E_FAIL, DXGI_ERROR_DEVICE_REMOVED], retried),
+                DeviceLost
+            );
+        }
+        for skip in [
+            HardwareSkip::Forced,
+            HardwareSkip::NoneListed,
+            HardwareSkip::NotAvailable,
+            HardwareSkip::Failed,
+        ] {
+            assert!(!skip.reason().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_stopgap_waits_longer_each_time_and_never_fails_a_stream() {
+        let secs = |n| hardware_retry_delay(n).as_secs();
+        assert_eq!(
+            [secs(0), secs(1), secs(2), secs(3), secs(4), secs(5)],
+            [15, 30, 60, 120, 240, 240]
+        );
+        assert_eq!(secs(u32::MAX), MAX_HARDWARE_RETRY_SECS);
+        // The stream fails on more than three rebuilds in 10 s: one every 15 s or more is safe.
+        assert!((0..40).all(|n| secs(n) > 10));
+    }
+
+    #[test]
+    fn the_peak_follows_the_mean() {
+        // Twice the mean stays twice the mean, up and down.
+        assert_eq!(scaled_peak(8_000_000, 4_000_000, 8_000_000), 16_000_000);
+        assert_eq!(scaled_peak(1_000_000, 4_000_000, 8_000_000), 2_000_000);
+        // Another multiple (the bench's --peak 3), and no overflow.
+        assert_eq!(scaled_peak(2_000_000, 4_000_000, 12_000_000), 6_000_000);
+        assert_eq!(scaled_peak(u32::MAX, 4_000_000, 8_000_000), u32::MAX);
+        // Never below the mean, whatever the first pair was.
+        assert_eq!(scaled_peak(5_000_000, 4_000_000, 2_000_000), 5_000_000);
+        assert_eq!(scaled_peak(5_000_000, 0, 1_000_000), 5_000_000);
+        // Rising: the peak first. Falling or equal: the mean first.
+        assert!(peak_before_mean(4_000_000, 8_000_000));
+        assert!(!peak_before_mean(8_000_000, 4_000_000));
+        assert!(!peak_before_mean(4_000_000, 4_000_000));
+    }
+
+    #[test]
+    fn each_step_of_a_rate_change_keeps_the_mean_under_the_peak() {
+        for (old, new) in [(4_000_000u32, 12_000_000u32), (12_000_000, 1_000_000)] {
+            let (old_peak, new_peak) = (old * 2, scaled_peak(new, old, old * 2));
+            // The pair after the first step.
+            let (mean, peak) = if peak_before_mean(old, new) {
+                (old, new_peak)
+            } else {
+                (new, old_peak)
+            };
+            assert!(mean <= peak, "{old} -> {new}");
+            assert!(new <= new_peak);
+        }
+    }
+
     #[test]
     fn the_order_ends_in_software() {
         let all = order(vec!["gpu", "direct"], vec!["cpu"], EncoderChoice::Auto);
@@ -179,6 +498,8 @@ mod tests {
         assert!(!above_ceiling(1920, 1080, 30));
         assert!(!above_ceiling(1080, 1920, 30));
         assert!(!above_ceiling(1280, 720, 24));
+        // Two bounds, each on its own: fewer pixels do not buy a higher rate.
+        assert!(above_ceiling(1280, 720, 60));
         assert!(above_ceiling(1920, 1080, 60));
         assert!(above_ceiling(2560, 1440, 30));
         assert!(above_ceiling(3840, 2160, 15));
