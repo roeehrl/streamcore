@@ -643,6 +643,28 @@ Desktop Duplication or GDI (on their own thread) when WGC shows nothing, and dua
   layout change (a new epoch) once it has held for 200 ms, so a drag is one change; the window
   closing is `SourceGone::Closed`; and a minimized window delivers nothing, like an idle screen. No window fit (`window_fit: false`) and no region of a
   window. Details are in `crates/streamcore-video-windows/README.md`.
+- **Encoder order (as shipped).** A stream's encoder is the first of these that configures:
+  the hardware H.264 MFTs `MFTEnum2` lists for the stream's adapter; when it lists none, the
+  adapter vendor's registered hardware MFTs, created directly; last, Microsoft's software H.264
+  encoder MFT. NVENC is not built. The software encoder ends the list on every computer, so one
+  with no usable hardware encoder (a virtual machine, a basic display driver, a GPU without an
+  H.264 encoder) still gets a picture.
+- **The software encoder (as shipped).** A synchronous MFT that takes NV12 in system memory.
+  The session's event thread is its only caller; `submit` records a GPU copy of the converted
+  frame into a staging texture and returns, and that thread waits for the copy, packs the frame
+  into a memory buffer and encodes it: one GPU copy and one CPU copy of 1.5 bytes per pixel a
+  frame, one frame in the encoder at a time. It is set for interactive use (low-latency mode, no
+  B frames, no periodic keyframe, fastest quality-versus-speed setting, at most 4 worker
+  threads and never more than half the logical processors, peak-constrained VBR at twice the
+  mean in place of the unconstrained VBR of 6.3.1, each value read back). Its `EncoderCaps` say
+  `hardware: false` and advertise the ceiling above, 1920x1080 at 30 fps, which a host plans
+  within; LTR, temporal layers and intra refresh stay `Unsupported`, and low-latency rate
+  control is `Confirmed` only once a session has read it back.
+- **Adapter policy (as shipped).** Per output: its own adapter if that has a hardware H.264
+  MFT; else a discrete adapter that has one, else any other adapter that has one (WGC then
+  captures on the encoder's adapter and DWM copies across); else `Software`, which names the
+  output's own adapter: capture and convert run on its device and the software encoder is fed
+  from it. The policy always has an answer for an output an adapter drives.
 
 ### 4.3 Linux (P7) and CPU fallback
 
