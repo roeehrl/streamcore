@@ -126,6 +126,16 @@ pub fn peak_before_mean(old_mean: u32, new_mean: u32) -> bool {
     new_mean > old_mean
 }
 
+/// The mean to set when the rate rises to `mean`: as asked, unless the session has a peak
+/// (`old_peak`, the one in effect) that could not be moved up first (`peak_moved` false); then
+/// no higher than that peak, so the encoder never holds a mean above its peak.
+pub fn mean_under_peak(mean: u32, old_peak: Option<u32>, peak_moved: bool) -> u32 {
+    match old_peak {
+        Some(peak) if !peak_moved => mean.min(peak),
+        _ => mean,
+    }
+}
+
 /// Why a hardware encoder was not created, from the `HRESULT` of the failed call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HardwareFailure {
@@ -448,6 +458,26 @@ mod tests {
         assert!(peak_before_mean(4_000_000, 8_000_000));
         assert!(!peak_before_mean(8_000_000, 4_000_000));
         assert!(!peak_before_mean(4_000_000, 4_000_000));
+    }
+
+    #[test]
+    fn a_peak_that_would_not_move_holds_the_mean() {
+        // Moved: the mean as asked.
+        assert_eq!(
+            mean_under_peak(12_000_000, Some(8_000_000), true),
+            12_000_000
+        );
+        // Refused: no higher than the peak in effect, and lower asks are untouched.
+        assert_eq!(
+            mean_under_peak(12_000_000, Some(8_000_000), false),
+            8_000_000
+        );
+        assert_eq!(
+            mean_under_peak(6_000_000, Some(8_000_000), false),
+            6_000_000
+        );
+        // No peak (unconstrained VBR, CBR): nothing to stay under.
+        assert_eq!(mean_under_peak(12_000_000, None, false), 12_000_000);
     }
 
     #[test]

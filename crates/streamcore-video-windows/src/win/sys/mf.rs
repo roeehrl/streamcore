@@ -1480,45 +1480,43 @@ fn read_codec_value(api: &ICodecAPI, key: &GUID) -> Option<String> {
 
 /// Changes the mean bitrate from `old` to `mean` and, for a session with a peak (`peak`: its
 /// first mean and peak), the peak with it, in the order that keeps the pair valid; then reads
-/// both back. Call it on a thread that may call the MFT.
+/// both back. A rising rate whose new peak is refused gets a mean no higher than the peak in
+/// effect (`software::mean_under_peak`), said in `refused`. Call it on a thread that may call
+/// the MFT.
 fn apply_rate(api: &ICodecAPI, old: u32, mean: u32, peak: Option<(u32, u32)>) -> RateChange {
-    let peak =
-        peak.map(|(first_mean, first_peak)| software::scaled_peak(mean, first_mean, first_peak));
+    let scaled =
+        |m| peak.map(|(first_mean, first_peak)| software::scaled_peak(m, first_mean, first_peak));
+    let (new_peak, old_peak) = (scaled(mean), scaled(old));
     let mut refused = Vec::new();
-    let mut set = |key: &GUID, value: u32, name: &str| {
-        if let Err(e) = set_codec_value(api, key, value) {
+    let mut set = |key: &GUID, value: u32, name: &str| match set_codec_value(api, key, value) {
+        Ok(()) => true,
+        Err(e) => {
             refused.push(format!("{name} {value} refused: {e}"));
+            false
         }
     };
-    let set_peak = |set: &mut dyn FnMut(&GUID, u32, &str)| {
-        if let Some(peak) = peak {
-            set(
-                &CODECAPI_AVEncCommonMaxBitRate,
-                peak,
-                "AVEncCommonMaxBitRate",
-            );
-        }
-    };
+    let max = &CODECAPI_AVEncCommonMaxBitRate;
+    let mean_key = &CODECAPI_AVEncCommonMeanBitRate;
     if software::peak_before_mean(old, mean) {
-        set_peak(&mut set);
-        set(
-            &CODECAPI_AVEncCommonMeanBitRate,
-            mean,
-            "AVEncCommonMeanBitRate",
-        );
+        let peak_moved = new_peak.is_none_or(|p| set(max, p, "AVEncCommonMaxBitRate"));
+        let held = software::mean_under_peak(mean, old_peak, peak_moved);
+        set(mean_key, held, "AVEncCommonMeanBitRate");
+        if held != mean {
+            refused.push(format!(
+                "AVEncCommonMeanBitRate held at {held}, the peak still in effect"
+            ));
+        }
     } else {
-        set(
-            &CODECAPI_AVEncCommonMeanBitRate,
-            mean,
-            "AVEncCommonMeanBitRate",
-        );
-        set_peak(&mut set);
+        set(mean_key, mean, "AVEncCommonMeanBitRate");
+        if let Some(p) = new_peak {
+            set(max, p, "AVEncCommonMaxBitRate");
+        }
     }
     RateChange {
         mean,
-        peak,
-        mean_readback: read_codec_value(api, &CODECAPI_AVEncCommonMeanBitRate),
-        peak_readback: peak.and_then(|_| read_codec_value(api, &CODECAPI_AVEncCommonMaxBitRate)),
+        peak: new_peak,
+        mean_readback: read_codec_value(api, mean_key),
+        peak_readback: new_peak.and_then(|_| read_codec_value(api, max)),
         refused,
     }
 }
