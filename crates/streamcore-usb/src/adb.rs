@@ -94,26 +94,41 @@ fn cabled(serial: &str) -> bool {
 /// of them is a cable. The rule goes by the serial, not by the listing's
 /// `usb:` field, because not every platform's server prints that field.
 pub fn parse_devices(listing: &str) -> BTreeSet<String> {
-    listing
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let (serial, state) = (fields.next()?, fields.next()?);
-            (state == "device" && cabled(serial)).then(|| serial.to_owned())
-        })
-        .collect()
+    let mut ready = BTreeSet::new();
+    for line in listing.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(serial), Some(state)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if !cabled(serial) {
+            continue;
+        }
+        // A serial listed twice goes by its last line, as in
+        // [`parse_not_ready`]: it is never in both lists.
+        if state == "device" {
+            ready.insert(serial.to_owned());
+        } else {
+            ready.remove(serial);
+        }
+    }
+    ready
 }
 
-/// Why a cabled device cannot carry a pipe yet.
+/// Why a cabled device cannot carry a pipe yet. More states may be told
+/// apart later, so a `match` on it needs a wildcard arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum AdbDeviceState {
     /// The device has not allowed this machine to debug it: its own screen
     /// asks, and the person has to unlock it and allow.
     Unauthorized,
     /// The server sees the device and gets no answer from it.
     Offline,
+    /// This machine's account may not open the device (`no permissions`):
+    /// the system's USB rules have to allow it.
+    NoPermissions,
     /// Any other state that is not ready (still connecting or authorizing,
-    /// a recovery or bootloader mode, no permission to open the device).
+    /// a recovery or bootloader mode).
     Other,
 }
 
@@ -153,6 +168,10 @@ pub fn parse_not_ready(listing: &str) -> Vec<AdbNotReady> {
             }
             "unauthorized" => AdbDeviceState::Unauthorized,
             "offline" => AdbDeviceState::Offline,
+            // The one state the server prints as two words.
+            "no" if line.split_whitespace().nth(2) == Some("permissions") => {
+                AdbDeviceState::NoPermissions
+            }
             _ => AdbDeviceState::Other,
         };
         let model = fields
@@ -485,7 +504,7 @@ garbage
                 not_ready("SERIAL0003", AdbDeviceState::Unauthorized, None),
                 not_ready("SERIAL0004", AdbDeviceState::Offline, Some("Tablet_9")),
                 not_ready("SERIAL0005", AdbDeviceState::Other, None),
-                not_ready("SERIAL0006", AdbDeviceState::Other, None),
+                not_ready("SERIAL0006", AdbDeviceState::NoPermissions, None),
             ]
         );
         // The ready devices are the same as before.
@@ -507,6 +526,12 @@ garbage
             [not_ready("SERIAL0008", AdbDeviceState::Unauthorized, None)]
         );
         assert!(parse_not_ready("SERIAL0008 offline\nSERIAL0008 device").is_empty());
+        // Both lists go by the last line, so a serial is never in both.
+        let twice = "SERIAL0008 device\nSERIAL0008 offline";
+        assert!(parse_devices(twice).is_empty());
+        assert_eq!(parse_not_ready(twice).len(), 1);
+        let twice = "SERIAL0008 offline\nSERIAL0008 device";
+        assert_eq!(parse_devices(twice).len(), 1);
     }
 
     #[test]
