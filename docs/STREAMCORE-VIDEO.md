@@ -1005,7 +1005,11 @@ service) -> ByteDuplex }` (`service` is `Session` or `Pairing`) and hand each pi
   `host:track-devices-l`, per pipe `host:transport:<serial>` + `tcp:<port>` or
   `localabstract:<name>`): adb forward, opened by the host, reverse as fallback; wireless-debugging
   serials ignored. Never kill a same-or-newer server, start one only when none runs, and never run
-  a bundled client against a foreign server.
+  a bundled client against a foreign server. Cabled devices the server lists in another state than
+  `device` (`unauthorized`, `offline`, others) are never events: the provider keeps them apart, by
+  serial with their state and the listing's model when it has one (`AdbProvider::not_ready`, from
+  the same tracking; `AdbServer::not_ready` asks once), so the host can say on its own screen why a
+  device does not connect. Like every label, that is for local display only.
 - **Device listeners** (adb, usbmux): Rust tokio listeners on 127.0.0.1, up to 4 pipes, with a fixed
   fallback port list the host also probes.
 - **AOA** (Android; macOS via IOUSBHost over `ByteDuplex`, Linux via `nusb`; not Windows): a link
