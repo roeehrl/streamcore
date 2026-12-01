@@ -242,16 +242,12 @@ pub struct OwnedWindow {
 /// window is owned, so it is not listed itself, and the entry is the app's only one. Such an
 /// entry is kept, and its content is the largest of the windows it owns that is shown, not a tool
 /// window and has an area (the front-most of equals); a dialog it also owns is smaller than the
-/// main window. With no such window, the entry is kept only when it asks for a taskbar button
-/// (`WS_EX_APPWINDOW`), with itself as its content; otherwise it is a placeholder nobody sees
-/// (a system host keeps one, and Alt+Tab does not show it) and is left out.
+/// main window. With no such window the entry shows nothing that could be streamed or placed,
+/// and it is left out, whatever its styles: a system host keeps such placeholders, some of them
+/// with `WS_EX_APPWINDOW`, and Alt+Tab does not show them.
 ///
 /// `owned` is front to back.
-pub fn entry_content(
-    entry: WindowId,
-    ex_style: u32,
-    owned: impl IntoIterator<Item = OwnedWindow>,
-) -> Option<WindowId> {
+pub fn entry_content(owned: impl IntoIterator<Item = OwnedWindow>) -> Option<WindowId> {
     let mut best: Option<OwnedWindow> = None;
     for candidate in owned {
         if !candidate.shown || candidate.tool || candidate.area == 0 {
@@ -261,10 +257,7 @@ pub fn entry_content(
             best = Some(candidate);
         }
     }
-    match best {
-        Some(content) => Some(content.window),
-        None => (ex_style & WS_EX_APPWINDOW != 0).then_some(entry),
-    }
+    best.map(|content| content.window)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -335,8 +328,13 @@ pub enum RectSpace {
     /// Physical desktop pixels, from a per-monitor-aware thread context.
     Physical,
     /// The window's own logical coordinates, from a thread context of the window's own
-    /// awareness, the rectangle converted with the window's transform first.
-    Logical(DpiAwareness),
+    /// awareness. The rectangle is converted with [`logical_rect`], anchored on where the window
+    /// is now in both spaces and scaled by `window_dpi / monitor_dpi`.
+    Logical {
+        awareness: DpiAwareness,
+        window_dpi: u32,
+        monitor_dpi: u32,
+    },
 }
 
 /// Which coordinates to move and size a window in ([`set_window_rect`]); `None` when none is
@@ -349,32 +347,105 @@ pub enum RectSpace {
 /// window's own awareness, with the rectangle converted to the window's logical coordinates: the
 /// caller's context and the window's then agree, and either reading gives the same place.
 ///
-/// - a per-monitor-aware window, or one whose awareness is unknown: [`RectSpace::Physical`];
-/// - an unaware window: logical, in an unaware context (every unaware context scales by 96);
-/// - a system-aware window: logical, in a system-aware context, when the window is drawn for
-///   the caller's own system DPI (`window_dpi == own_system_dpi`), which is what a system-aware
-///   context of the caller scales by. A process started before the user changed the scaling
-///   keeps the old system DPI, and then the two differ: physical when the window is not scaled
-///   on its monitor (`window_dpi == monitor_dpi`), else `None`.
+/// - a window Windows does not stretch (`window_dpi == monitor_dpi`, as at 100 % for every
+///   window), a per-monitor-aware window, or one whose awareness is unknown:
+///   [`RectSpace::Physical`], as there is nothing to convert;
+/// - a stretched unaware window: logical, in an unaware context (every unaware context scales
+///   by 96);
+/// - a stretched system-aware window: logical, in a system-aware context, when the window is
+///   drawn for the caller's own system DPI (`window_dpi == own_system_dpi`), which is what a
+///   system-aware context of the caller scales by. A process started before the user changed
+///   the scaling keeps the old system DPI, and then the two differ: `None`;
+/// - a window that is not per-monitor aware and whose DPI or monitor DPI is unknown: `None`.
 pub fn rect_space(
     awareness: Option<DpiAwareness>,
     window_dpi: Option<u32>,
     monitor_dpi: Option<u32>,
     own_system_dpi: Option<u32>,
 ) -> Option<RectSpace> {
-    match awareness {
-        None | Some(DpiAwareness::PerMonitorAware) => Some(RectSpace::Physical),
-        Some(DpiAwareness::Unaware) => Some(RectSpace::Logical(DpiAwareness::Unaware)),
-        Some(DpiAwareness::SystemAware) => {
-            if window_dpi.is_some() && window_dpi == own_system_dpi {
-                Some(RectSpace::Logical(DpiAwareness::SystemAware))
-            } else if window_dpi.is_some() && window_dpi == monitor_dpi {
-                Some(RectSpace::Physical)
-            } else {
-                None
-            }
-        }
+    if window_dpi.is_some() && window_dpi == monitor_dpi {
+        return Some(RectSpace::Physical);
     }
+    let awareness = match awareness {
+        None | Some(DpiAwareness::PerMonitorAware) => return Some(RectSpace::Physical),
+        Some(awareness) => awareness,
+    };
+    let (window_dpi, monitor_dpi) = (window_dpi?, monitor_dpi?);
+    if awareness == DpiAwareness::SystemAware && own_system_dpi != Some(window_dpi) {
+        return None;
+    }
+    Some(RectSpace::Logical {
+        awareness,
+        window_dpi,
+        monitor_dpi,
+    })
+}
+
+/// A rectangle in physical desktop pixels as a window's logical coordinates, for a window
+/// Windows stretches by `monitor_dpi / window_dpi`: anchored on the window's outer rectangle's
+/// origin as read in both spaces now (`physical_origin`, `logical_origin`), every edge's distance
+/// from it scaled by `window_dpi / monitor_dpi` and rounded to the nearest pixel. The window
+/// stays on its monitor (a fit is to the work area of the monitor it is on), where the mapping
+/// is that one scale. `None` for a zero DPI, an empty result or one Windows could not take.
+pub fn logical_rect(
+    rect: TargetRect,
+    physical_origin: (i32, i32),
+    logical_origin: (i32, i32),
+    window_dpi: u32,
+    monitor_dpi: u32,
+) -> Option<TargetRect> {
+    if window_dpi == 0 || monitor_dpi == 0 {
+        return None;
+    }
+    let (num, den) = (i64::from(window_dpi), i64::from(monitor_dpi));
+    // Rounds half away from zero.
+    let scale = |d: i64| {
+        let scaled = d * num;
+        (scaled + scaled.signum() * den / 2) / den
+    };
+    let edge = |origin: i32, logical: i32, at: i64| {
+        i32::try_from(i64::from(logical) + scale(at - i64::from(origin))).ok()
+    };
+    let (x, y) = (i64::from(rect.x), i64::from(rect.y));
+    let left = edge(physical_origin.0, logical_origin.0, x)?;
+    let top = edge(physical_origin.1, logical_origin.1, y)?;
+    let right = edge(
+        physical_origin.0,
+        logical_origin.0,
+        x + i64::from(rect.width),
+    )?;
+    let bottom = edge(
+        physical_origin.1,
+        logical_origin.1,
+        y + i64::from(rect.height),
+    )?;
+    let converted = TargetRect::from_edges(left, top, right, bottom);
+    converted.is_valid().then_some(converted)
+}
+
+/// Why [`try_set_window_rect`] did not ask Windows to place a window, or why Windows refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlacementRefusal {
+    /// The rectangle is empty.
+    EmptyRect,
+    /// The window has closed (or its layout could not be read).
+    NoWindow,
+    /// The window belongs to the calling process.
+    OwnProcess,
+    /// [`WindowLayout::higher_integrity`].
+    HigherIntegrity,
+    /// The window is maximized: [`restore_window`] first.
+    Maximized,
+    /// The window is minimized: [`restore_window`] first.
+    Minimized,
+    /// The rectangle would change the size of a window that is not resizable.
+    NotResizable,
+    /// [`rect_space`] found no safe coordinates for this window.
+    NoSafeCoordinates,
+    /// Windows refused the thread DPI context the request is made in.
+    ContextRefused,
+    /// `SetWindowPos` failed, with this `HRESULT`.
+    Rejected(i32),
 }
 
 /// Where a window is and the room it has, for a host that moves or sizes it (for example to fit
@@ -857,7 +928,7 @@ pub fn running_apps() -> Vec<AppWindow> {
             // The last test, and a plain one: no DPI context is changed, because a size that is
             // zero is zero in every DPI's units.
             let content = if !minimized && has_no_area(window) {
-                entry_content(window, facts.ex_style, owned_by(window, &windows))?
+                entry_content(owned_by(window, &windows))?
             } else {
                 window
             };
@@ -1083,13 +1154,16 @@ pub fn restore_window(window: WindowId) -> bool {
 /// request is posted to the window's thread, so an app that has stopped responding cannot block
 /// the caller (it moves when it wakes). A move that keeps the size adds `SWP_NOSIZE`.
 ///
-/// **Scaling.** `rect` is in physical pixels, as [`window_layout`] reads them. For a
-/// per-monitor-aware window the request is made in those, under a per-monitor-aware thread
-/// context. For a window that is not (DPI-unaware or system-aware, which Windows stretches on a
-/// scaled monitor) it is made in the window's own logical coordinates, under a thread context of
-/// the window's awareness, so the place does not depend on which thread Windows reads the
-/// posted request on; see [`rect_space`] for why and for the one case refused. The app's own
-/// rounding to its logical units can leave the size a pixel or two off at 125 % to 200 %.
+/// **Scaling.** `rect` is in physical pixels, as [`window_layout`] reads them. For a window
+/// Windows does not stretch (any window at 100 %, and every per-monitor-aware window) the
+/// request is made in those, under a per-monitor-aware thread context. For a DPI-unaware or
+/// system-aware window that Windows stretches on a scaled monitor it is made in the window's
+/// own logical coordinates ([`logical_rect`]), under a thread context of the window's
+/// awareness, so the place does not depend on which thread Windows reads the posted request
+/// on; see [`rect_space`] for why and for the cases refused. Rounding to logical units can
+/// leave the size a pixel or two off at 125 % to 200 %.
+///
+/// [`try_set_window_rect`] says why a request was not made.
 ///
 /// **The outer rectangle, not the visible frame.** `rect` includes the invisible resize borders
 /// around the window. A caller that wants the visible frame at a given place adds back the
@@ -1112,37 +1186,45 @@ pub fn restore_window(window: WindowId) -> bool {
 /// window, would be moved instead. Windows reuses handles slowly, so this is left as it is.
 #[cfg(windows)]
 pub fn set_window_rect(window: WindowId, rect: TargetRect) -> bool {
+    try_set_window_rect(window, rect).is_ok()
+}
+
+/// [`set_window_rect`], saying why nothing was requested or why Windows refused: for a host's
+/// log, and for diagnosing a placement that did not happen.
+#[cfg(windows)]
+pub fn try_set_window_rect(window: WindowId, rect: TargetRect) -> Result<(), PlacementRefusal> {
     if !rect.is_valid() {
-        return false;
+        return Err(PlacementRefusal::EmptyRect);
     }
-    let Some(layout) = window_layout(window) else {
-        return false;
-    };
-    if !layout.placeable() || layout.maximized || layout.minimized {
-        return false;
+    let layout = window_layout(window).ok_or(PlacementRefusal::NoWindow)?;
+    if layout.own_process {
+        return Err(PlacementRefusal::OwnProcess);
+    }
+    if layout.higher_integrity {
+        return Err(PlacementRefusal::HigherIntegrity);
+    }
+    if layout.maximized {
+        return Err(PlacementRefusal::Maximized);
+    }
+    if layout.minimized {
+        return Err(PlacementRefusal::Minimized);
     }
     let resized = rect.width != layout.outer.width || rect.height != layout.outer.height;
     if resized && !layout.resizable {
-        return false;
+        return Err(PlacementRefusal::NotResizable);
     }
     let own_system_dpi = match layout.dpi_awareness {
         Some(DpiAwareness::SystemAware) => sys::desktop::system_dpi(),
         _ => None,
     };
-    let Some(space) = rect_space(
+    let space = rect_space(
         layout.dpi_awareness,
         layout.window_dpi,
         layout.monitor_dpi,
         own_system_dpi,
-    ) else {
-        return false;
-    };
-    sys::desktop::set_window_rect_async(
-        window,
-        [rect.x, rect.y, rect.width, rect.height],
-        space,
-        !resized,
     )
+    .ok_or(PlacementRefusal::NoSafeCoordinates)?;
+    sys::desktop::set_window_rect_async(window, rect, space, !resized)
 }
 
 /// Whether the interactive desktop can take input now. A poll, by documented calls only:
@@ -1802,29 +1884,45 @@ mod tests {
     fn rect_space_matches_the_window_awareness() {
         use DpiAwareness::{PerMonitorAware, SystemAware, Unaware};
         let physical = Some(RectSpace::Physical);
-        // Per-monitor aware, or unknown: physical, at any scaling.
-        assert_eq!(
-            rect_space(Some(PerMonitorAware), Some(144), Some(144), Some(96)),
-            physical
-        );
-        assert_eq!(rect_space(None, None, Some(144), None), physical);
-        // Unaware: its own logical coordinates, scaled or not.
-        for monitor in [Some(96), Some(120), Some(192), None] {
-            assert_eq!(
-                rect_space(Some(Unaware), Some(96), monitor, Some(96)),
-                Some(RectSpace::Logical(Unaware))
-            );
+        let logical = |awareness, window_dpi, monitor_dpi| {
+            Some(RectSpace::Logical {
+                awareness,
+                window_dpi,
+                monitor_dpi,
+            })
+        };
+        // Not stretched (every window at 100 %): physical, whatever the awareness.
+        for awareness in [
+            None,
+            Some(Unaware),
+            Some(SystemAware),
+            Some(PerMonitorAware),
+        ] {
+            assert_eq!(rect_space(awareness, Some(96), Some(96), None), physical);
         }
-        // System aware, drawn for the caller's system DPI: logical.
-        assert_eq!(
-            rect_space(Some(SystemAware), Some(144), Some(96), Some(144)),
-            Some(RectSpace::Logical(SystemAware))
-        );
-        // Drawn for another system DPI: physical only where it is not stretched.
         assert_eq!(
             rect_space(Some(SystemAware), Some(120), Some(120), Some(144)),
             physical
         );
+        // Per-monitor aware, or unknown: physical, at any scaling.
+        assert_eq!(
+            rect_space(Some(PerMonitorAware), Some(144), Some(96), Some(96)),
+            physical
+        );
+        assert_eq!(rect_space(None, None, Some(144), None), physical);
+        // Stretched unaware: its own logical coordinates.
+        for monitor in [120, 144, 192] {
+            assert_eq!(
+                rect_space(Some(Unaware), Some(96), Some(monitor), None),
+                logical(Unaware, 96, monitor)
+            );
+        }
+        // Stretched system aware, drawn for the caller's system DPI: logical.
+        assert_eq!(
+            rect_space(Some(SystemAware), Some(144), Some(96), Some(144)),
+            logical(SystemAware, 144, 96)
+        );
+        // Drawn for another system DPI, or a DPI unknown: no safe coordinates.
         assert_eq!(
             rect_space(Some(SystemAware), Some(120), Some(144), Some(96)),
             None
@@ -1833,9 +1931,37 @@ mod tests {
             rect_space(Some(SystemAware), None, Some(96), Some(96)),
             None
         );
+        assert_eq!(rect_space(Some(Unaware), Some(96), None, None), None);
+    }
+
+    #[test]
+    fn logical_rects_scale_from_where_the_window_is() {
+        // Unaware at 150 %: physical (300, 150) is logical (200, 100).
+        let rect = TargetRect::new(0, 0, 1920, 1032);
         assert_eq!(
-            rect_space(Some(SystemAware), Some(96), Some(96), None),
-            physical
+            logical_rect(rect, (300, 150), (200, 100), 96, 144),
+            Some(TargetRect::new(0, 0, 1280, 688))
+        );
+        // A window on a monitor to the right at 200 %, with its own logical origin there.
+        let rect = TargetRect::new(2000, 100, 800, 600);
+        assert_eq!(
+            logical_rect(rect, (2100, 200), (2050, 150), 96, 192),
+            Some(TargetRect::new(2000, 100, 400, 300))
+        );
+        // Rounded to the nearest pixel, on both sides of the anchor.
+        assert_eq!(
+            logical_rect(TargetRect::new(-1, 1, 5, 5), (0, 0), (0, 0), 96, 120),
+            Some(TargetRect::new(-1, 1, 4, 4))
+        );
+        // At equal DPIs it only moves by the difference of the origins.
+        assert_eq!(
+            logical_rect(TargetRect::new(10, 20, 30, 40), (5, 5), (5, 5), 96, 96),
+            Some(TargetRect::new(10, 20, 30, 40))
+        );
+        assert_eq!(logical_rect(rect, (0, 0), (0, 0), 96, 0), None);
+        assert_eq!(
+            logical_rect(TargetRect::new(0, 0, 1, 1), (0, 0), (0, 0), 1, 1000),
+            None
         );
     }
 
@@ -1850,11 +1976,10 @@ mod tests {
 
     #[test]
     fn an_entry_with_no_area_shows_the_window_it_owns() {
-        let entry = WindowId(0x10);
         // A legacy app's taskbar window: its main window, not the dialog in front of it.
         let main = owned(0x20, 800 * 600);
         let dialog = owned(0x30, 300 * 200);
-        assert_eq!(entry_content(entry, 0, [dialog, main]), Some(main.window));
+        assert_eq!(entry_content([dialog, main]), Some(main.window));
         // Hidden, cloaked, tool and empty windows do not count.
         let palette = OwnedWindow {
             tool: true,
@@ -1865,31 +1990,24 @@ mod tests {
             ..owned(0x50, 1920 * 1080)
         };
         assert_eq!(
-            entry_content(entry, 0, [palette, hidden, owned(0x60, 0), dialog]),
+            entry_content([palette, hidden, owned(0x60, 0), dialog]),
             Some(dialog.window)
         );
         // Equals: the front-most.
         assert_eq!(
-            entry_content(entry, 0, [owned(0x70, 100), owned(0x80, 100)]),
+            entry_content([owned(0x70, 100), owned(0x80, 100)]),
             Some(WindowId(0x70))
         );
     }
 
     #[test]
     fn an_entry_with_no_area_and_nothing_shown_is_a_placeholder() {
-        let entry = WindowId(0x10);
-        assert_eq!(entry_content(entry, 0, []), None);
+        assert_eq!(entry_content([]), None);
         let hidden = OwnedWindow {
             shown: false,
             ..owned(0x20, 640 * 480)
         };
-        assert_eq!(entry_content(entry, 0, [hidden]), None);
-        // Unless it asks for a taskbar button: then it is its own content.
-        assert_eq!(entry_content(entry, WS_EX_APPWINDOW, [hidden]), Some(entry));
-        assert_eq!(
-            entry_content(entry, WS_EX_APPWINDOW, [owned(0x30, 10)]),
-            Some(WindowId(0x30))
-        );
+        assert_eq!(entry_content([hidden, owned(0x30, 0)]), None);
     }
 
     #[test]

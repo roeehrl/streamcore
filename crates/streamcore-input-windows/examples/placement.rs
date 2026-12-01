@@ -30,13 +30,13 @@
 //! that `window_layout` reports it as `higher_integrity` and that `restore_window` and
 //! `set_window_rect` refuse it at once. Its last line is `ELEVATED n passed, m failed`.
 //!
-//! The run also checks two things of `running_apps` with windows of its own: an entry with no
-//! area that owns a shown window (as some legacy apps' taskbar windows do) is listed with that
-//! window as its content, one with `WS_EX_APPWINDOW` and nothing shown is listed as its own
-//! content, and one with neither is not listed. And it opens a DPI-unaware, a system-aware and a
-//! per-monitor-aware window in the second copy and fits each, which exercises the coordinate
-//! conversion `set_window_rect` does for the first two; at 100 % scaling that conversion changes
-//! nothing, so only a scaled monitor checks that the coordinates are right.
+//! The run also checks `running_apps` with windows of its own: an entry with no area that owns
+//! a shown window (as some legacy apps' taskbar windows do) is listed with that window as its
+//! content, and one with no area that shows nothing is not listed, with `WS_EX_APPWINDOW` or
+//! without. And it opens a DPI-unaware, a system-aware and a per-monitor-aware window in the
+//! second copy and fits each. At 100 % scaling no window is stretched, so all three are placed
+//! in physical pixels; only a scaled monitor exercises the conversion `set_window_rect` does
+//! for the first two. A refused placement prints its reason (`try_set_window_rect`).
 //!
 //! Every check prints `PASS name`, `FAIL name: detail` or `SKIP name: reason` (an `INFO` line is
 //! not a check); the last line is `PLACEMENT n passed, m failed`, and the exit code is 0 only when
@@ -71,7 +71,8 @@ mod placement {
     use streamcore_input_windows::TargetRect;
     use streamcore_input_windows::desktop::DpiAwareness;
     use streamcore_input_windows::desktop::{
-        self, RESTORE_WAIT, WindowId, WindowLayout, restore_window, set_window_rect, window_layout,
+        self, RESTORE_WAIT, WindowId, WindowLayout, restore_window, try_set_window_rect,
+        window_layout,
     };
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Security::{
@@ -139,6 +140,22 @@ mod placement {
 
     fn ensure(ok: bool, detail: impl FnOnce() -> String) -> Result<(), String> {
         if ok { Ok(()) } else { Err(detail()) }
+    }
+
+    /// `set_window_rect`, with the reason when it is refused.
+    fn place(window: WindowId, rect: TargetRect) -> Result<(), String> {
+        try_set_window_rect(window, rect).map_err(|why| {
+            let layout = window_layout(window);
+            format!("set_window_rect({rect:?}) refused: {why:?}; layout {layout:?}")
+        })
+    }
+
+    /// `set_window_rect` expected to refuse; the reason it did, or an error when it did not.
+    fn refused(window: WindowId, rect: TargetRect) -> Result<String, String> {
+        match try_set_window_rect(window, rect) {
+            Ok(()) => Err(format!("set_window_rect({rect:?}) acted")),
+            Err(why) => Ok(format!("{why:?}")),
+        }
     }
 
     // The test windows.
@@ -346,7 +363,7 @@ mod placement {
         let title = |name: &str| format!("placement {tag} {name}");
         // Waits for the listed ones; the others are then checked against the same list.
         let _ = find(&title("entry"));
-        let _ = find(&title("empty app"));
+
         let apps = desktop::running_apps();
         let listed = |name: &str| apps.iter().find(|app| app.title == title(name));
         out.check(
@@ -366,15 +383,11 @@ mod placement {
             ),
         );
         out.check(
-            "an entry with no area and WS_EX_APPWINDOW is listed as itself",
-            match listed("empty app") {
-                Some(app) => ensure(app.content == app.window, || format!("{app:?}")),
-                None => Err("not listed".into()),
-            },
-        );
-        out.check(
-            "a window with no area that shows nothing is not listed",
-            ensure(listed("empty").is_none(), || "listed".into()),
+            "a window with no area that shows nothing is not listed, WS_EX_APPWINDOW or not",
+            ensure(
+                listed("empty").is_none() && listed("empty app").is_none(),
+                || "listed".into(),
+            ),
         );
     }
 
@@ -396,7 +409,7 @@ mod placement {
                             700,
                             500,
                         );
-                        ensure(set_window_rect(window, moved), || "refused".into())?;
+                        place(window, moved)?;
                         layout_when(window, |l| l.outer_is_near(&moved, 2)).map(|_| ())
                     })
             });
@@ -447,9 +460,7 @@ mod placement {
         let target = layout
             .fit_to_aspect(aspect_w, aspect_h)
             .ok_or_else(|| format!("no fit for {layout:?}"))?;
-        ensure(set_window_rect(window, target), || {
-            format!("set_window_rect({target:?}) refused")
-        })?;
+        place(window, target)?;
         let after = layout_when(window, |l| l.outer_is_near(&target, 2))?;
         let (frame, work) = (after.frame, after.work_area);
         ensure(frame.clipped_to(&work) == frame, || {
@@ -514,7 +525,7 @@ mod placement {
             layout.and_then(|layout| {
                 let moved =
                     TargetRect::new(layout.work_area.x + 40, layout.work_area.y + 30, 640, 480);
-                ensure(set_window_rect(window, moved), || "refused".into())?;
+                place(window, moved)?;
                 layout_when(window, |l| l.outer_is_near(&moved, 0)).map(|_| ())
             })
         });
@@ -522,9 +533,7 @@ mod placement {
             // SAFETY: posts a show command to another process's window.
             let _ = unsafe { ShowWindowAsync(hwnd(window), SW_MINIMIZE) };
             layout_when(window, |l| l.minimized).and_then(|layout| {
-                ensure(!set_window_rect(window, layout.outer), || {
-                    "set_window_rect took a minimized window".into()
-                })?;
+                refused(window, layout.outer)?;
                 ensure(restore_window(window), || "returned false".into())?;
                 let after = window_layout(window).ok_or("no layout")?;
                 ensure(!after.minimized && !after.maximized, || {
@@ -561,18 +570,14 @@ mod placement {
                     layout.outer.width + 100,
                     layout.outer.height,
                 );
-                ensure(!set_window_rect(window, bigger), || {
-                    "set_window_rect resized it".into()
-                })?;
+                refused(window, bigger)?;
                 let moved = TargetRect::new(
                     layout.outer.x + 20,
                     layout.outer.y + 20,
                     layout.outer.width,
                     layout.outer.height,
                 );
-                ensure(set_window_rect(window, moved), || {
-                    "a move was refused".into()
-                })?;
+                place(window, moved)?;
                 layout_when(window, |l| l.outer_is_near(&moved, 0)).map(|_| ())
             })
         });
@@ -599,14 +604,15 @@ mod placement {
         out.check("a request to a hung window does not block", {
             let started = Instant::now();
             let layout = window_layout(normal);
-            let posted = layout.is_some_and(|l| {
+            let posted = layout.map(|l| {
                 let moved = TargetRect::new(l.outer.x + 30, l.outer.y + 30, 700, 500);
-                set_window_rect(normal, moved)
+                try_set_window_rect(normal, moved)
             });
             let took = started.elapsed();
-            ensure(posted && took < Duration::from_millis(100), || {
-                format!("{layout:?}: set_window_rect {posted} after {took:?}")
-            })
+            ensure(
+                posted.is_some_and(|p| p.is_ok()) && took < Duration::from_millis(100),
+                || format!("{layout:?}: set_window_rect {posted:?} after {took:?}"),
+            )
         });
     }
 
@@ -622,9 +628,7 @@ mod placement {
                 };
                 ensure(flagged && !layout.placeable(), || format!("{layout:?}"))?;
                 ensure(!restore_window(window), || "restore_window acted".into())?;
-                ensure(!set_window_rect(window, layout.outer), || {
-                    "set_window_rect acted".into()
-                })
+                refused(window, layout.outer).map(|_| ())
             })
         });
     }
@@ -729,11 +733,14 @@ mod placement {
                 )
             });
             let started = Instant::now();
-            let moved = set_window_rect(window, rect);
+            let result = try_set_window_rect(window, rect);
             let took = started.elapsed();
-            ensure(!moved && took < Duration::from_millis(100), || {
-                format!("set_window_rect {moved} after {took:?}")
-            })
+            out.info(&format!("set_window_rect: {result:?} after {took:?}"));
+            ensure(
+                result == Err(desktop::PlacementRefusal::HigherIntegrity)
+                    && took < Duration::from_millis(100),
+                || format!("set_window_rect {result:?} after {took:?}"),
+            )
         });
     }
 

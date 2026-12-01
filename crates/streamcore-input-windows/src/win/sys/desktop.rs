@@ -8,7 +8,10 @@ use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 
-use crate::desktop::{DpiAwareness, IntegrityRead, RectSpace, WindowId};
+use crate::desktop::{
+    DpiAwareness, IntegrityRead, PlacementRefusal, RectSpace, WindowId, logical_rect,
+};
+use crate::geometry::TargetRect;
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, LPARAM, POINT, RECT,
@@ -41,8 +44,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_SYSTEM_AWARE,
     DPI_AWARENESS_CONTEXT_UNAWARE, DPI_AWARENESS_PER_MONITOR_AWARE, DPI_AWARENESS_SYSTEM_AWARE,
     DPI_AWARENESS_UNAWARE, GetAwarenessFromDpiAwarenessContext, GetDpiForMonitor, GetDpiForSystem,
-    GetDpiForWindow, GetWindowDpiAwarenessContext, MDT_EFFECTIVE_DPI,
-    PhysicalToLogicalPointForPerMonitorDPI, SetThreadDpiAwarenessContext,
+    GetDpiForWindow, GetWindowDpiAwarenessContext, MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetClientRect,
@@ -392,69 +394,68 @@ pub fn monitor_of(window: WindowId) -> Option<MonitorArea> {
 }
 
 /// `SetWindowPos` with `SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS` (and `SWP_NOSIZE`
-/// when `keep_size`): moves and sizes the window to `[x, y, width, height]`, given in physical
-/// desktop pixels. For another thread's window the request is posted to that thread, so the
-/// caller never waits for it. Whether Windows accepted the request.
+/// when `keep_size`): moves and sizes the window to `rect`, given in physical desktop pixels.
+/// For another thread's window the request is posted to that thread, so the caller never waits
+/// for it.
 ///
 /// `space` says in which coordinates the request is made (see [`RectSpace`]):
 /// [`Physical`](RectSpace::Physical) under a per-monitor-aware thread context, as given;
-/// [`Logical`](RectSpace::Logical) under the window's own awareness, with both corners converted
-/// to the window's logical coordinates first (`PhysicalToLogicalPointForPerMonitorDPI`, which
-/// uses the window's transform whatever the caller's awareness). False, with nothing done, when
-/// Windows refuses that context or the conversion.
+/// [`Logical`](RectSpace::Logical) under a context of the window's own awareness, `rect`
+/// converted with [`logical_rect`] from where the window is now in both spaces.
 pub fn set_window_rect_async(
     window: WindowId,
-    rect: [i32; 4],
+    rect: TargetRect,
     space: RectSpace,
     keep_size: bool,
-) -> bool {
+) -> Result<(), PlacementRefusal> {
     let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
     if keep_size {
         flags |= SWP_NOSIZE;
     }
-    match space {
-        RectSpace::Physical => in_physical_pixels(|| set_window_pos(window, rect, flags)),
-        RectSpace::Logical(awareness) => {
-            let context = match awareness {
-                DpiAwareness::Unaware => DPI_AWARENESS_CONTEXT_UNAWARE,
-                DpiAwareness::SystemAware => DPI_AWARENESS_CONTEXT_SYSTEM_AWARE,
-                // Its logical coordinates are physical ones.
-                DpiAwareness::PerMonitorAware => {
-                    return in_physical_pixels(|| set_window_pos(window, rect, flags));
-                }
-            };
-            in_context(&[context], |switched| {
-                let far = (
-                    rect[0].saturating_add(rect[2]),
-                    rect[1].saturating_add(rect[3]),
-                );
-                let (Some(near), Some(far)) = (
-                    to_logical(window, (rect[0], rect[1])),
-                    to_logical(window, far),
-                ) else {
-                    return false;
-                };
-                let size = [far.0 - near.0, far.1 - near.1];
-                switched
-                    && size[0] > 0
-                    && size[1] > 0
-                    && set_window_pos(window, [near.0, near.1, size[0], size[1]], flags)
-            })
+    let edges = |r: TargetRect| [r.x, r.y, r.width, r.height];
+    let (awareness, window_dpi, monitor_dpi) = match space {
+        RectSpace::Physical
+        | RectSpace::Logical {
+            awareness: DpiAwareness::PerMonitorAware,
+            ..
+        } => return in_physical_pixels(|| set_window_pos(window, edges(rect), flags)),
+        RectSpace::Logical {
+            awareness,
+            window_dpi,
+            monitor_dpi,
+        } => (awareness, window_dpi, monitor_dpi),
+    };
+    let context = match awareness {
+        DpiAwareness::SystemAware => DPI_AWARENESS_CONTEXT_SYSTEM_AWARE,
+        _ => DPI_AWARENESS_CONTEXT_UNAWARE,
+    };
+    let physical = window_rect(window).ok_or(PlacementRefusal::NoWindow)?;
+    in_context(&[context], |switched| {
+        if !switched {
+            return Err(PlacementRefusal::ContextRefused);
         }
-    }
+        let mut logical = RECT::default();
+        // SAFETY: `logical` is a live RECT the call writes; it fails for a handle that names no
+        // window.
+        unsafe { GetWindowRect(handle(window), &mut logical) }
+            .map_err(|_| PlacementRefusal::NoWindow)?;
+        let converted = logical_rect(
+            rect,
+            (physical[0], physical[1]),
+            (logical.left, logical.top),
+            window_dpi,
+            monitor_dpi,
+        )
+        .ok_or(PlacementRefusal::NoSafeCoordinates)?;
+        set_window_pos(window, edges(converted), flags)
+    })
 }
 
-/// A point in physical desktop pixels as the window's logical coordinates.
-fn to_logical(window: WindowId, (x, y): (i32, i32)) -> Option<(i32, i32)> {
-    let mut point = POINT { x, y };
-    // SAFETY: `point` is a live POINT the call reads and writes; it fails for a handle that
-    // names no window.
-    unsafe { PhysicalToLogicalPointForPerMonitorDPI(Some(handle(window)), &mut point) }
-        .as_bool()
-        .then_some((point.x, point.y))
-}
-
-fn set_window_pos(window: WindowId, rect: [i32; 4], flags: SET_WINDOW_POS_FLAGS) -> bool {
+fn set_window_pos(
+    window: WindowId,
+    rect: [i32; 4],
+    flags: SET_WINDOW_POS_FLAGS,
+) -> Result<(), PlacementRefusal> {
     // SAFETY: a request on a window handle with plain values; it fails for a handle that names
     // no window, or one Windows does not let this process move.
     unsafe {
@@ -468,7 +469,7 @@ fn set_window_pos(window: WindowId, rect: [i32; 4], flags: SET_WINDOW_POS_FLAGS)
             flags,
         )
     }
-    .is_ok()
+    .map_err(|error| PlacementRefusal::Rejected(error.code().0))
 }
 
 /// The calling process's ID.

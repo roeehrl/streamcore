@@ -18,6 +18,11 @@
 //! Run from a service or over SSH there is no interactive desktop, and it says so: no foreground
 //! app, no windows, a `Detached` session.
 
+// The diagnostics of each listed window (its extended style and the windows it owns) read
+// Win32 directly, which is `unsafe` in windows-rs; the crate denies unsafe outside `src/win/sys`
+// and this example allows it for itself.
+#![allow(unsafe_code)]
+
 #[cfg(not(windows))]
 fn main() {
     println!("desktop: this example reads the Windows desktop; nothing was run");
@@ -35,9 +40,58 @@ mod show {
     use std::thread::sleep;
     use std::time::{Duration, Instant};
 
+    use std::ffi::c_void;
+
     use streamcore_input_windows::desktop::{
-        self, ForegroundApp, LayoutId, SessionState, labelled_keys,
+        self, ForegroundApp, LayoutId, SessionState, WindowId, labelled_keys,
     };
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowRect,
+        IsWindowVisible,
+    };
+    use windows::core::BOOL;
+
+    fn hwnd(window: WindowId) -> HWND {
+        HWND(window.native_id() as i64 as isize as *mut c_void)
+    }
+
+    /// `EnumWindows`' callback: adds the window to the `Vec<HWND>` `list` points to.
+    unsafe extern "system" fn collect(window: HWND, list: LPARAM) -> BOOL {
+        // SAFETY: `list` is the `Vec<HWND>` `diagnostics` passes, live for the enumeration.
+        unsafe { &mut *(list.0 as *mut Vec<HWND>) }.push(window);
+        true.into()
+    }
+
+    /// The window's extended style, how many top-level windows it owns (and how many of those
+    /// are visible), and its outer size as `GetWindowRect` reads it in this process's units.
+    fn diagnostics(window: WindowId) -> String {
+        let handle = hwnd(window);
+        let mut all: Vec<HWND> = Vec::new();
+        // SAFETY: `collect` matches the callback and gets the pointer to `all`, live meanwhile.
+        let _ = unsafe { EnumWindows(Some(collect), LPARAM(&raw mut all as isize)) };
+        let owned: Vec<HWND> = all
+            .into_iter()
+            // SAFETY: a query on a window handle.
+            .filter(|w| unsafe { GetWindow(*w, GW_OWNER) }.is_ok_and(|o| o == handle))
+            .collect();
+        // SAFETY: a query on a window handle.
+        let visible = owned
+            .iter()
+            .filter(|w| unsafe { IsWindowVisible(**w) }.as_bool());
+        let visible = visible.count();
+        // SAFETY: reads one of the window's own values.
+        let ex_style = unsafe { GetWindowLongW(handle, GWL_EXSTYLE) } as u32;
+        let mut rect = RECT::default();
+        // SAFETY: `rect` is a live RECT the call writes.
+        let size = unsafe { GetWindowRect(handle, &mut rect) }
+            .map(|()| format!("{}x{}", rect.right - rect.left, rect.bottom - rect.top))
+            .unwrap_or_else(|_| "unreadable".into());
+        format!(
+            "ex_style {ex_style:#010x}, owns {} ({visible} visible), size {size}",
+            owned.len()
+        )
+    }
 
     struct Out(Option<File>);
 
@@ -115,8 +169,13 @@ mod show {
                 app.title,
                 app.window
             ));
+            out.line(&format!("     {}", diagnostics(app.window)));
             if app.content != app.window {
-                out.line(&format!("     shown in {:?}", app.content));
+                out.line(&format!(
+                    "     content {:?}: {}",
+                    app.content,
+                    diagnostics(app.content)
+                ));
             }
             // Where it is, and the number a capture backend would name it by.
             match desktop::window_bounds(app.content) {

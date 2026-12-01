@@ -177,7 +177,8 @@ encoder exists. `win::probe::run` is the bench's full probe, which also times th
     borders added back; `outer_is_near` tells a window that is already there, so a repeated fit
     leaves it alone; and `set_window_rect(id, rect)` asks for it (`SetWindowPos` with
     `SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS`, so a hung app cannot block the host;
-    for a DPI-unaware or system-aware window, in the window's own logical coordinates).
+    for a DPI-unaware or system-aware window that Windows stretches, in the window's own
+    logical coordinates).
     They refuse the host's own windows, an elevated app's windows for a host that is not
     elevated, and a new size for a window without a sizing border.
   - *Closing* the window raises the item's `Closed`: `source_gone(SourceGone::Closed)`, once.
