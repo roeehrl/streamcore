@@ -1,0 +1,549 @@
+//! A check of window placement (`desktop::window_layout`, `restore_window`, `set_window_rect`
+//! and `WindowLayout::fit_to_aspect`) on a real Windows PC, run in the interactive session:
+//!
+//! ```text
+//! cargo run -p streamcore-input-windows --example placement
+//! cargo run -p streamcore-input-windows --example placement -- --hung --out placement.txt
+//! cargo run -p streamcore-input-windows --example placement -- --elevated
+//! ```
+//!
+//! It starts a second copy of itself, which opens test windows of its own: a resizable window,
+//! shown maximized, and a fixed-size one (no sizing border). Then it restores, minimizes,
+//! maximizes, moves and fits those windows from this process, as a host would another app's,
+//! and checks what each call answered and where the windows ended up. It also opens a window of
+//! its own and checks that the calls leave it alone. No other app's window is touched.
+//!
+//! `--hung` adds two windows (one maximized) whose thread stops taking messages, and checks, once
+//! Windows reports them hung (about five seconds), that `restore_window` refuses at once and
+//! `set_window_rect` posts its request without waiting.
+//! `--elevated` starts the second copy elevated instead (Windows asks for consent) and checks
+//! that every call refuses its windows; run it from a console that is not elevated.
+//!
+//! Every check prints `PASS name`, `FAIL name: detail` or `SKIP name: reason` (an `INFO` line is
+//! not a check); the last line is `PLACEMENT n passed, m failed`, and the exit code is 0 only when
+//! nothing failed. `--out <path>` writes the same lines to a file. The second copy closes when
+//! the run ends (an elevated one after 60 seconds on its own).
+
+// The test windows are plain Win32, which is `unsafe` in windows-rs. The crate denies unsafe
+// outside `src/win/sys`; this example allows it for itself.
+#![allow(unsafe_code)]
+
+#[cfg(not(windows))]
+fn main() {
+    println!("placement: this example moves real windows and needs Windows; nothing was run");
+}
+
+#[cfg(windows)]
+fn main() {
+    std::process::exit(placement::run());
+}
+
+#[cfg(windows)]
+mod placement {
+    use std::cell::{Cell, RefCell};
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::io::Write;
+    use std::process::{Child, Command};
+    use std::sync::mpsc;
+    use std::thread::{self, sleep};
+    use std::time::{Duration, Instant};
+
+    use streamcore_input_windows::TargetRect;
+    use streamcore_input_windows::desktop::{
+        self, RESTORE_WAIT, WindowId, WindowLayout, restore_window, set_window_rect, window_layout,
+    };
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, IsHungAppWindow, MSG, PM_REMOVE,
+        PeekMessageW, RegisterClassW, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_MINIMIZE, SW_SHOWMAXIMIZED,
+        SW_SHOWNORMAL, ShowWindow, ShowWindowAsync, TranslateMessage, WINDOW_STYLE, WNDCLASSW,
+        WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
+    };
+    use windows::core::{HSTRING, PCWSTR, w};
+
+    const CLASS: PCWSTR = w!("StreamCorePlacementTest");
+
+    struct Out {
+        file: RefCell<Option<File>>,
+        passed: Cell<u32>,
+        failed: Cell<u32>,
+    }
+
+    impl Out {
+        fn line(&self, text: &str) {
+            println!("{text}");
+            if let Some(file) = &mut *self.file.borrow_mut() {
+                let _ = writeln!(file, "{text}");
+            }
+        }
+
+        fn info(&self, text: &str) {
+            self.line(&format!("INFO {text}"));
+        }
+
+        fn check(&self, name: &str, result: Result<(), String>) {
+            match result {
+                Ok(()) => {
+                    self.passed.set(self.passed.get() + 1);
+                    self.line(&format!("PASS {name}"));
+                }
+                Err(detail) => {
+                    self.failed.set(self.failed.get() + 1);
+                    self.line(&format!("FAIL {name}: {detail}"));
+                }
+            }
+        }
+    }
+
+    fn ensure(ok: bool, detail: impl FnOnce() -> String) -> Result<(), String> {
+        if ok { Ok(()) } else { Err(detail()) }
+    }
+
+    // The test windows.
+
+    extern "system" fn window_proc(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        // SAFETY: the arguments are passed on exactly as the system delivered them.
+        unsafe { DefWindowProcW(window, message, wparam, lparam) }
+    }
+
+    fn register_class() {
+        // SAFETY: a null name asks for the module of this process; the handle needs no release.
+        let module = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: module.into(),
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        // SAFETY: `class` is fully initialized, and the strings it points to are static. A
+        // second registration fails harmlessly.
+        unsafe { RegisterClassW(&class) };
+    }
+
+    /// Creates a window on the calling thread and shows it as `show` says.
+    fn open_window(title: &str, style: WINDOW_STYLE, show: SHOW_WINDOW_CMD) -> Option<HWND> {
+        // SAFETY: a null name asks for the module of this process; the handle needs no release.
+        let module = unsafe { GetModuleHandleW(None) }.ok()?;
+        let title = HSTRING::from(title);
+        // SAFETY: the class is registered by `register_class`; `title` outlives the call.
+        let window = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                CLASS,
+                &title,
+                style,
+                200,
+                150,
+                640,
+                420,
+                None,
+                None,
+                Some(module.into()),
+                None,
+            )
+        }
+        .ok()?;
+        // SAFETY: `window` is this thread's live window.
+        let _ = unsafe { ShowWindow(window, show) };
+        Some(window)
+    }
+
+    /// Takes and dispatches this thread's messages for `time`.
+    fn pump_for(time: Duration) {
+        let until = Instant::now() + time;
+        let mut message = MSG::default();
+        while Instant::now() < until {
+            // SAFETY: `message` is a live MSG the calls fill and read, on this thread.
+            unsafe {
+                while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+            sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn hwnd(window: WindowId) -> HWND {
+        HWND(window.native_id() as i64 as isize as *mut c_void)
+    }
+
+    /// The second copy: opens the test windows and keeps them responsive for `seconds`.
+    fn child(tag: &str, seconds: u64, hung: bool) {
+        register_class();
+        if hung {
+            let tag = tag.to_owned();
+            thread::spawn(move || {
+                register_class();
+                let _ = open_window(
+                    &format!("placement {tag} hung"),
+                    WS_OVERLAPPEDWINDOW,
+                    SW_SHOWMAXIMIZED,
+                );
+                let _ = open_window(
+                    &format!("placement {tag} hung normal"),
+                    WS_OVERLAPPEDWINDOW,
+                    SW_SHOWNORMAL,
+                );
+                pump_for(Duration::from_millis(500));
+                // From here the window's thread takes no messages.
+                sleep(Duration::from_secs(seconds));
+            });
+        }
+        let _ = open_window(
+            &format!("placement {tag} resizable"),
+            WS_OVERLAPPEDWINDOW,
+            SW_SHOWMAXIMIZED,
+        );
+        let _ = open_window(
+            &format!("placement {tag} fixed"),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            SW_SHOWNORMAL,
+        );
+        pump_for(Duration::from_secs(seconds));
+    }
+
+    // The checks.
+
+    /// The listed window whose title is `title`, waiting up to 30 seconds for it to appear (an
+    /// elevated second copy waits for the user's consent).
+    fn find(title: &str) -> Option<WindowId> {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(app) = desktop::running_apps()
+                .into_iter()
+                .find(|app| app.title == title)
+            {
+                return Some(app.window);
+            }
+            if Instant::now() > until {
+                return None;
+            }
+            sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// The window's layout once `done` holds, waiting up to 2 seconds.
+    fn layout_when(
+        window: WindowId,
+        done: impl Fn(&WindowLayout) -> bool,
+    ) -> Result<WindowLayout, String> {
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let layout = window_layout(window).ok_or("no layout")?;
+            if done(&layout) {
+                return Ok(layout);
+            }
+            if Instant::now() > until {
+                return Err(format!("not there after 2 s: {layout:?}"));
+            }
+            sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Fits the window to `aspect_w`:`aspect_h` and checks where its visible frame ended up.
+    fn fit(window: WindowId, aspect_w: u32, aspect_h: u32) -> Result<(), String> {
+        let layout = window_layout(window).ok_or("no layout")?;
+        let target = layout
+            .fit_to_aspect(aspect_w, aspect_h)
+            .ok_or_else(|| format!("no fit for {layout:?}"))?;
+        ensure(set_window_rect(window, target), || {
+            format!("set_window_rect({target:?}) refused")
+        })?;
+        let after = layout_when(window, |l| l.outer_is_near(&target, 2))?;
+        let (frame, work) = (after.frame, after.work_area);
+        ensure(frame.clipped_to(&work) == frame, || {
+            format!("frame {frame:?} leaves the work area {work:?}")
+        })?;
+        let exact = f64::from(frame.width) * f64::from(aspect_h) / f64::from(aspect_w);
+        ensure((f64::from(frame.height) - exact).abs() <= 2.0, || {
+            format!("frame {frame:?} is not {aspect_w}:{aspect_h}")
+        })?;
+        ensure(
+            frame.width >= work.width - 2 || frame.height >= work.height - 2,
+            || format!("frame {frame:?} is not the largest in {work:?}"),
+        )?;
+        // A second fit finds it in place.
+        let again = window_layout(window).ok_or("no layout")?;
+        let second = again.fit_to_aspect(aspect_w, aspect_h).ok_or("no fit")?;
+        ensure(again.outer_is_near(&second, 2), || {
+            format!("refit moves it again: {:?} to {second:?}", again.outer)
+        })
+    }
+
+    fn check_resizable(out: &Out, window: WindowId) {
+        out.check(
+            "layout of a maximized window",
+            layout_when(window, |l| l.maximized).and_then(|layout| {
+                out.info(&format!("{layout:?}"));
+                ensure(
+                    layout.resizable
+                        && !layout.minimized
+                        && !layout.own_process
+                        && !layout.higher_integrity
+                        && layout.monitor_dpi.is_some_and(|dpi| dpi >= 96)
+                        && layout.frame.clipped_to(&layout.outer) == layout.frame
+                        && layout.frame.clipped_to(&layout.work_area) == layout.frame,
+                    || format!("{layout:?}"),
+                )?;
+                ensure(layout.fit_to_aspect(4, 3).is_none(), || {
+                    "a maximized window has a fit".into()
+                })
+            }),
+        );
+        out.check("restore a maximized window", {
+            let started = Instant::now();
+            let restored = restore_window(window);
+            let took = started.elapsed();
+            ensure(restored, || "restore_window returned false".into()).and_then(|()| {
+                let layout = window_layout(window).ok_or("no layout")?;
+                ensure(!layout.maximized && !layout.minimized, || {
+                    format!("{layout:?}")
+                })?;
+                ensure(took < RESTORE_WAIT, || format!("took {took:?}"))
+            })
+        });
+        out.check("restoring a restored window does nothing", {
+            ensure(restore_window(window), || "returned false".into())
+        });
+        out.check("fit 4:3", fit(window, 4, 3));
+        out.check("fit 3:4", fit(window, 3, 4));
+        out.check("fit 16:10", fit(window, 16, 10));
+        out.check("move without resizing", {
+            let layout = window_layout(window).ok_or("no layout".to_owned());
+            layout.and_then(|layout| {
+                let moved =
+                    TargetRect::new(layout.work_area.x + 40, layout.work_area.y + 30, 640, 480);
+                ensure(set_window_rect(window, moved), || "refused".into())?;
+                layout_when(window, |l| l.outer_is_near(&moved, 0)).map(|_| ())
+            })
+        });
+        out.check("restore a minimized window", {
+            // SAFETY: posts a show command to another process's window.
+            let _ = unsafe { ShowWindowAsync(hwnd(window), SW_MINIMIZE) };
+            layout_when(window, |l| l.minimized).and_then(|layout| {
+                ensure(!set_window_rect(window, layout.outer), || {
+                    "set_window_rect took a minimized window".into()
+                })?;
+                ensure(restore_window(window), || "returned false".into())?;
+                let after = window_layout(window).ok_or("no layout")?;
+                ensure(!after.minimized && !after.maximized, || {
+                    format!("{after:?}")
+                })
+            })
+        });
+        out.check("restore a window minimized from maximized", {
+            // SAFETY: posts show commands to another process's window.
+            let _ = unsafe { ShowWindowAsync(hwnd(window), SW_MAXIMIZE) };
+            layout_when(window, |l| l.maximized).and_then(|_| {
+                // SAFETY: as above.
+                let _ = unsafe { ShowWindowAsync(hwnd(window), SW_MINIMIZE) };
+                layout_when(window, |l| l.minimized)?;
+                ensure(restore_window(window), || "returned false".into())?;
+                let after = window_layout(window).ok_or("no layout")?;
+                ensure(!after.minimized && !after.maximized, || {
+                    format!("{after:?}")
+                })
+            })
+        });
+    }
+
+    fn check_fixed(out: &Out, window: WindowId) {
+        out.check("a fixed-size window", {
+            let layout = window_layout(window).ok_or("no layout".to_owned());
+            layout.and_then(|layout| {
+                out.info(&format!("{layout:?}"));
+                ensure(!layout.resizable, || "reported resizable".into())?;
+                ensure(layout.fit_to_aspect(4, 3).is_none(), || "has a fit".into())?;
+                let bigger = TargetRect::new(
+                    layout.outer.x,
+                    layout.outer.y,
+                    layout.outer.width + 100,
+                    layout.outer.height,
+                );
+                ensure(!set_window_rect(window, bigger), || {
+                    "set_window_rect resized it".into()
+                })?;
+                let moved = TargetRect::new(
+                    layout.outer.x + 20,
+                    layout.outer.y + 20,
+                    layout.outer.width,
+                    layout.outer.height,
+                );
+                ensure(set_window_rect(window, moved), || {
+                    "a move was refused".into()
+                })?;
+                layout_when(window, |l| l.outer_is_near(&moved, 0)).map(|_| ())
+            })
+        });
+    }
+
+    fn check_hung(out: &Out, maximized: WindowId, normal: WindowId) {
+        let until = Instant::now() + Duration::from_secs(10);
+        // SAFETY: a query on another process's window handle.
+        while !unsafe { IsHungAppWindow(hwnd(maximized)) }.as_bool() && Instant::now() < until {
+            sleep(Duration::from_millis(100));
+        }
+        out.check("a hung window is refused at once", {
+            let started = Instant::now();
+            let layout = window_layout(maximized);
+            let restored = restore_window(maximized);
+            let took = started.elapsed();
+            ensure(
+                layout.is_some_and(|l| l.maximized)
+                    && !restored
+                    && took < Duration::from_millis(100),
+                || format!("{layout:?}: restore_window {restored} after {took:?}"),
+            )
+        });
+        out.check("a request to a hung window does not block", {
+            let started = Instant::now();
+            let layout = window_layout(normal);
+            let posted = layout.is_some_and(|l| {
+                let moved = TargetRect::new(l.outer.x + 30, l.outer.y + 30, 700, 500);
+                set_window_rect(normal, moved)
+            });
+            let took = started.elapsed();
+            ensure(posted && took < Duration::from_millis(100), || {
+                format!("{layout:?}: set_window_rect {posted} after {took:?}")
+            })
+        });
+    }
+
+    fn check_refused(out: &Out, name: &str, window: WindowId, own: bool) {
+        out.check(name, {
+            let layout = window_layout(window).ok_or("no layout".to_owned());
+            layout.and_then(|layout| {
+                out.info(&format!("{layout:?}"));
+                let flagged = if own {
+                    layout.own_process
+                } else {
+                    layout.higher_integrity
+                };
+                ensure(flagged && !layout.placeable(), || format!("{layout:?}"))?;
+                ensure(!restore_window(window), || "restore_window acted".into())?;
+                ensure(!set_window_rect(window, layout.outer), || {
+                    "set_window_rect acted".into()
+                })
+            })
+        });
+    }
+
+    fn start_child(tag: &str, seconds: u64, hung: bool, elevated: bool) -> Option<Child> {
+        let exe = std::env::current_exe().ok()?;
+        let mut args = vec!["--child".to_owned(), tag.to_owned(), seconds.to_string()];
+        if hung {
+            args.push("--hung".to_owned());
+        }
+        if elevated {
+            let file = HSTRING::from(exe.as_os_str());
+            let params = HSTRING::from(args.join(" "));
+            // SAFETY: the strings outlive the call; Windows asks the user for consent.
+            unsafe { ShellExecuteW(None, w!("runas"), &file, &params, None, SW_SHOWNORMAL) };
+            return None;
+        }
+        Command::new(exe).args(args).spawn().ok()
+    }
+
+    pub fn run() -> i32 {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let value = |flag: &str| {
+            args.iter()
+                .position(|a| a == flag)
+                .and_then(|i| args.get(i + 1))
+        };
+        let hung = args.iter().any(|a| a == "--hung");
+        if let Some(tag) = value("--child") {
+            let seconds = args
+                .iter()
+                .position(|a| a == "--child")
+                .and_then(|i| args.get(i + 2))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(60);
+            child(tag, seconds, hung);
+            return 0;
+        }
+        let elevated = args.iter().any(|a| a == "--elevated");
+        let out = Out {
+            file: RefCell::new(value("--out").and_then(|path| File::create(path).ok())),
+            passed: Cell::new(0),
+            failed: Cell::new(0),
+        };
+        out.info(&format!(
+            "os_version {}, session {:?}",
+            desktop::os_version(),
+            desktop::session_state()
+        ));
+        let tag = format!("{}", std::process::id());
+        let mut second = start_child(&tag, 60, hung, elevated);
+
+        // A window of this process, on a thread that keeps it responsive.
+        let (sender, own) = mpsc::channel();
+        let own_title = format!("placement {tag} own");
+        thread::spawn(move || {
+            register_class();
+            let _ =
+                sender.send(open_window(&own_title, WS_OVERLAPPEDWINDOW, SW_SHOWNORMAL).is_some());
+            pump_for(Duration::from_secs(60));
+        });
+        let _ = own.recv();
+        match find(&format!("placement {tag} own")) {
+            Some(window) => check_refused(&out, "own windows are left alone", window, true),
+            None => out.check("own window", Err("not listed".into())),
+        }
+
+        let resizable = find(&format!("placement {tag} resizable"));
+        let fixed = find(&format!("placement {tag} fixed"));
+        match (resizable, fixed) {
+            (Some(resizable), Some(fixed)) if elevated => {
+                check_refused(
+                    &out,
+                    "an elevated app's window is refused",
+                    resizable,
+                    false,
+                );
+                check_refused(
+                    &out,
+                    "an elevated app's fixed window is refused",
+                    fixed,
+                    false,
+                );
+            }
+            (Some(resizable), Some(fixed)) => {
+                check_resizable(&out, resizable);
+                check_fixed(&out, fixed);
+            }
+            _ => out.check(
+                "test windows",
+                Err("the second copy's windows did not appear".into()),
+            ),
+        }
+        if hung && !elevated {
+            match (
+                find(&format!("placement {tag} hung")),
+                find(&format!("placement {tag} hung normal")),
+            ) {
+                (Some(maximized), Some(normal)) => check_hung(&out, maximized, normal),
+                _ => out.check("hung windows", Err("not listed".into())),
+            }
+        } else {
+            out.line("SKIP hung windows: run with --hung, without --elevated");
+        }
+
+        if let Some(child) = &mut second {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let (passed, failed) = (out.passed.get(), out.failed.get());
+        out.line(&format!("PLACEMENT {passed} passed, {failed} failed"));
+        i32::from(failed > 0)
+    }
+}

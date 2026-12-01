@@ -1,5 +1,6 @@
-//! Reading the desktop: top-level windows and their processes, the session's desktops and the
-//! Windows version. Every function takes and returns plain values; a [`WindowId`] is a window
+//! Reading the desktop: top-level windows and their processes, where a window is and the
+//! monitor it is on, the session's desktops and the Windows version; and the few requests that
+//! change a window (bring it to the foreground, restore it, move and size it). Every function takes and returns plain values; a [`WindowId`] is a window
 //! handle kept as a number, and a stale one only makes the calls here find nothing.
 
 use std::ffi::{OsString, c_void};
@@ -14,7 +15,13 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
+    TOKEN_QUERY, TokenIntegrityLevel,
+};
 use windows::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK,
     WTSActive, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
@@ -25,18 +32,20 @@ use windows::Win32::System::StationsAndDesktops::{
 };
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::{
-    GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+    SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetClientRect,
-    GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW, GetWindowThreadProcessId,
-    InternalGetWindowText, IsIconic, IsWindow, IsWindowVisible, SW_RESTORE, SetForegroundWindow,
-    ShowWindowAsync,
+    EnumWindows, FindWindowExW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetClientRect,
+    GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, InternalGetWindowText, IsHungAppWindow, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowPos, ShowWindowAsync,
 };
 use windows::core::{BOOL, PWSTR, w};
 
@@ -186,15 +195,15 @@ pub fn frame_bounds(window: WindowId) -> Option<[i32; 4]> {
     Some([rect.left, rect.top, rect.right, rect.bottom])
 }
 
-/// The window's client area as `[left, top, right, bottom]` in physical desktop pixels: read
-/// under a per-monitor-aware thread context, which is put back before returning. `None` for a
-/// window that is gone.
+/// Runs `read` with the calling thread in a per-monitor-aware DPI context, so window and
+/// monitor rectangles read (or set) in it are in physical desktop pixels, and puts the thread's
+/// own context back before returning.
 ///
 /// The context asked for is per-monitor v2, which Windows has from 10 1703; an older one
 /// refuses it (the call returns null and changes nothing) and is asked for per-monitor v1
-/// instead. If that is refused too the thread's context stays as it is, and the rectangle is in
+/// instead. If that is refused too the thread's context stays as it is, and `read` works in
 /// whatever units the calling thread already uses.
-pub fn client_bounds(window: WindowId) -> Option<[i32; 4]> {
+fn in_physical_pixels<T>(read: impl FnOnce() -> T) -> T {
     let mut before = DPI_AWARENESS_CONTEXT::default();
     for context in [
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -208,26 +217,199 @@ pub fn client_bounds(window: WindowId) -> Option<[i32; 4]> {
             break;
         }
     }
-    let mut rect = RECT::default();
-    let mut origin = POINT::default();
-    // SAFETY: `rect` is a live RECT the call writes; it fails for a handle that names no
-    // window.
-    let read = unsafe { GetClientRect(handle(window), &mut rect) }.is_ok()
-        // SAFETY: `origin` is a live POINT the call reads and writes; it returns false for a
-        // handle that names no window.
-        && unsafe { ClientToScreen(handle(window), &mut origin) }.as_bool();
+    let value = read();
     if !before.is_invalid() {
         // SAFETY: restores the context this thread had before this function changed it.
         unsafe { SetThreadDpiAwarenessContext(before) };
     }
-    read.then(|| {
-        [
-            origin.x,
-            origin.y,
-            origin.x.saturating_add(rect.right),
-            origin.y.saturating_add(rect.bottom),
-        ]
+    value
+}
+
+/// The window's client area as `[left, top, right, bottom]` in physical desktop pixels: read
+/// under a per-monitor-aware thread context (see [`in_physical_pixels`]). `None` for a window
+/// that is gone.
+pub fn client_bounds(window: WindowId) -> Option<[i32; 4]> {
+    in_physical_pixels(|| {
+        let mut rect = RECT::default();
+        let mut origin = POINT::default();
+        // SAFETY: `rect` is a live RECT the call writes; it fails for a handle that names no
+        // window.
+        let read = unsafe { GetClientRect(handle(window), &mut rect) }.is_ok()
+            // SAFETY: `origin` is a live POINT the call reads and writes; it returns false for a
+            // handle that names no window.
+            && unsafe { ClientToScreen(handle(window), &mut origin) }.as_bool();
+        read.then(|| {
+            [
+                origin.x,
+                origin.y,
+                origin.x.saturating_add(rect.right),
+                origin.y.saturating_add(rect.bottom),
+            ]
+        })
     })
+}
+
+/// The window's outer rectangle (`GetWindowRect`: the frame, the invisible resize borders
+/// around it and nothing else) as `[left, top, right, bottom]` in physical desktop pixels, read
+/// under a per-monitor-aware thread context. `None` for a window that is gone.
+pub fn window_rect(window: WindowId) -> Option<[i32; 4]> {
+    in_physical_pixels(|| {
+        let mut rect = RECT::default();
+        // SAFETY: `rect` is a live RECT the call writes; it fails for a handle that names no
+        // window.
+        unsafe { GetWindowRect(handle(window), &mut rect) }.ok()?;
+        Some([rect.left, rect.top, rect.right, rect.bottom])
+    })
+}
+
+/// `IsZoomed`: the window is maximized.
+pub fn is_maximized(window: WindowId) -> bool {
+    // SAFETY: a query on a window handle; false for one that names no window.
+    unsafe { IsZoomed(handle(window)) }.as_bool()
+}
+
+/// `IsHungAppWindow`: Windows considers the window's thread not responding (it has not
+/// taken a message for about five seconds).
+pub fn is_hung(window: WindowId) -> bool {
+    // SAFETY: a query on a window handle; false for one that names no window.
+    unsafe { IsHungAppWindow(handle(window)) }.as_bool()
+}
+
+/// The window's style (`GWL_STYLE`); 0 for a window that is gone.
+pub fn style(window: WindowId) -> u32 {
+    // SAFETY: reads one of the window's own values by a predefined index.
+    unsafe { GetWindowLongW(handle(window), GWL_STYLE) as u32 }
+}
+
+/// The monitor a window is on, as [`monitor_of`] reads it.
+#[derive(Debug, Clone, Copy)]
+pub struct MonitorArea {
+    /// The monitor's work area (`rcWork`: the monitor less the taskbar and docked app bars), as
+    /// `[left, top, right, bottom]` in physical desktop pixels.
+    pub work: [i32; 4],
+    /// The monitor's effective DPI (`GetDpiForMonitor`, `MDT_EFFECTIVE_DPI`): 96 at 100 %
+    /// scaling. `None` when Windows will not say.
+    pub dpi: Option<u32>,
+}
+
+/// The monitor a window is on (`MonitorFromWindow`, the nearest one when it is on none; for a
+/// minimized window, the one it was on before it was minimized), read under a per-monitor-aware
+/// thread context. `None` when Windows has no monitor for it.
+pub fn monitor_of(window: WindowId) -> Option<MonitorArea> {
+    in_physical_pixels(|| {
+        // SAFETY: a query on a window handle; with MONITOR_DEFAULTTONEAREST it returns a monitor
+        // for any window, and null only for a handle that names none.
+        let monitor = unsafe { MonitorFromWindow(handle(window), MONITOR_DEFAULTTONEAREST) };
+        if monitor.is_invalid() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `monitor` is the handle returned above; `info` is a live MONITORINFO with its
+        // size set, which the call fills.
+        if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            return None;
+        }
+        let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+        // SAFETY: `monitor` is the handle returned above; `dpi_x` and `dpi_y` are live u32s the
+        // call writes.
+        let dpi = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+            .ok()
+            .and_then(|()| (dpi_x != 0).then_some(dpi_x));
+        let work = info.rcWork;
+        Some(MonitorArea {
+            work: [work.left, work.top, work.right, work.bottom],
+            dpi,
+        })
+    })
+}
+
+/// `SetWindowPos` with `SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS`: moves and sizes the
+/// window to `[x, y, width, height]` in physical desktop pixels (the coordinates are taken under
+/// a per-monitor-aware thread context). For another thread's window the request is posted to
+/// that thread, so the caller never waits for it. Whether Windows accepted the request.
+pub fn set_window_rect_async(window: WindowId, rect: [i32; 4]) -> bool {
+    in_physical_pixels(|| {
+        // SAFETY: a request on a window handle with plain values; it fails for a handle that
+        // names no window, or one Windows does not let this process move.
+        unsafe {
+            SetWindowPos(
+                handle(window),
+                None,
+                rect[0],
+                rect[1],
+                rect[2],
+                rect[3],
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            )
+        }
+        .is_ok()
+    })
+}
+
+/// The calling process's ID.
+pub fn current_process_id() -> u32 {
+    // SAFETY: the call takes no arguments.
+    unsafe { GetCurrentProcessId() }
+}
+
+/// The integrity level of a process's token: the last sub-authority of its mandatory label's
+/// SID (`SECURITY_MANDATORY_MEDIUM_RID` 0x2000 for a standard user's process, `_HIGH_RID`
+/// 0x3000 for an elevated one). `None` when the token cannot be read.
+fn token_integrity(process: HANDLE) -> Option<u32> {
+    let mut token = HANDLE::default();
+    // SAFETY: `process` is a process handle the caller holds open (or the current process's
+    // pseudo-handle); `token` is a live HANDLE the call writes, closed below.
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.ok()?;
+    // A TOKEN_MANDATORY_LABEL and its SID: 16 bytes and at most 68. u64s for the alignment.
+    let mut buffer = [0u64; 16];
+    let mut written = 0u32;
+    // SAFETY: `token` is open with TOKEN_QUERY; `buffer` is writable for the byte length
+    // given, and `written` is a live u32 the call writes.
+    let read = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buffer.as_mut_ptr().cast()),
+            size_of_val(&buffer) as u32,
+            &mut written,
+        )
+    };
+    let level = read.ok().and_then(|()| {
+        // SAFETY: the call succeeded for TokenIntegrityLevel, so `buffer` starts with a
+        // TOKEN_MANDATORY_LABEL (and is aligned for it), whose SID points into `buffer`.
+        let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid };
+        if sid.is_invalid() {
+            return None;
+        }
+        // SAFETY: `sid` is the valid SID Windows wrote into `buffer`, which is live.
+        let count = unsafe { *GetSidSubAuthorityCount(sid) };
+        let last = u32::from(count).checked_sub(1)?;
+        // SAFETY: `last` is below the SID's sub-authority count, so the pointer is inside it.
+        Some(unsafe { *GetSidSubAuthority(sid, last) })
+    });
+    // SAFETY: `token` was opened above and is closed exactly once.
+    let _ = unsafe { CloseHandle(token) };
+    level
+}
+
+/// The integrity level of a process (see [`token_integrity`]), opened with the least access
+/// that allows it. `None` when it cannot be read.
+pub fn process_integrity(pid: u32) -> Option<u32> {
+    // SAFETY: opens a process by ID with query-only access; the handle is closed below.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let level = token_integrity(process);
+    // SAFETY: `process` was opened above and is closed exactly once.
+    let _ = unsafe { CloseHandle(process) };
+    level
+}
+
+/// The integrity level of the calling process.
+pub fn own_integrity() -> Option<u32> {
+    // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no closing.
+    token_integrity(unsafe { GetCurrentProcess() })
 }
 
 /// The window's extended style (`GWL_EXSTYLE`); 0 for a window that is gone.
@@ -287,8 +469,8 @@ pub fn top_level_windows() -> Vec<WindowId> {
     list
 }
 
-/// Posts a restore to a minimized window (`ShowWindowAsync`, so the caller never waits for the
-/// window's thread). `SW_RESTORE` also activates the window.
+/// Posts a restore to a minimized or maximized window (`ShowWindowAsync`, so the caller never
+/// waits for the window's thread). `SW_RESTORE` also activates the window.
 pub fn restore(window: WindowId) {
     // SAFETY: posts a show command to a window handle; nothing happens for one that names none.
     let _ = unsafe { ShowWindowAsync(handle(window), SW_RESTORE) };

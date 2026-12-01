@@ -138,7 +138,8 @@ encoder exists. `win::probe::run` is the bench's full probe, which also times th
 - **A window as the source.** `CaptureTarget::Window { window_id }` captures one window with a
   capture item made for it (`IGraphicsCaptureItemInterop::CreateForWindow`); `caps()` lists
   `Window`, with `window_fit: false` because the backend never moves, resizes or raises the
-  window. `window_id` is a native window id: the window's handle value sign-extended to 64 bits
+  window (a host that fits the window to its client's screen does it with the input crate's
+  `desktop::window_layout`, `restore_window` and `set_window_rect`; see *Fitting* below). `window_id` is a native window id: the window's handle value sign-extended to 64 bits
   (`window::handle_from_native_id`), which names the window on this computer until it closes and
   means nothing in another run. A host gets one from the input crate's
   `WindowId::native_id()`; the two crates share the number, not a dependency. `open` answers
@@ -162,6 +163,20 @@ encoder exists. `win::probe::run` is the bench's full probe, which also times th
     `window::SizeTracker`, tested on every platform. A move alone raises no frame and no event:
     a host that maps input polls the window's bounds (the input crate's
     `desktop::window_bounds`).
+  - *Fitting* the window to a client's screen is the host's, with the input crate's
+    `desktop` functions; the capture follows the new size as it follows any resize.
+    `window_layout(id)` reads the window's outer rectangle (`GetWindowRect`), its visible frame
+    (`DWMWA_EXTENDED_FRAME_BOUNDS`, the rectangle the capture shows), whether it is maximized,
+    minimized or resizable (`WS_THICKFRAME`), and the work area and DPI of its monitor, all in
+    physical pixels. `restore_window(id)` takes a maximized or minimized window back to its
+    normal size (`SW_RESTORE`, waiting up to 500 ms; at once false for a window Windows reports
+    as hung). `WindowLayout::fit_to_aspect(w, h)` gives the outer rectangle that makes the
+    visible frame the largest `w`:`h` rectangle in the work area, centred, with the invisible
+    borders added back; `outer_is_near` tells a window that is already there, so a repeated fit
+    leaves it alone; and `set_window_rect(id, rect)` asks for it (`SetWindowPos` with
+    `SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS`, so a hung app cannot block the host).
+    They refuse the host's own windows, an elevated app's windows for a host that is not
+    elevated, and a new size for a window without a sizing border.
   - *Closing* the window raises the item's `Closed`: `source_gone(SourceGone::Closed)`, once.
     A window that closed between `open` and `start` subscribing to `Closed` raised it to no one,
     so `start` asks again right after subscribing and reports it the same way, after the

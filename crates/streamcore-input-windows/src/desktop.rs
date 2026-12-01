@@ -1,7 +1,8 @@
 //! The state of the Windows desktop a stream host reports and acts on: the focused window's
 //! keyboard layout, the foreground app, the windows a switcher would list, bringing one of them
-//! to the foreground, where a window is on the desktop, whether the desktop can take input now,
-//! and the Windows version.
+//! to the foreground, where a window is on the desktop, placing a window (restore, move and
+//! size, fit to a client's aspect), whether the desktop can take input now, and the Windows
+//! version.
 //!
 //! Every function here is safe to call from any thread and injects nothing: none of them needs
 //! the [`InputLease`](crate::InputLease). They are polls. Nothing here registers for a
@@ -15,7 +16,16 @@
 //! **A process with no interactive desktop** (a service, or a shell reached over SSH) has no
 //! foreground window and sees no application windows: [`focused_layout`], [`focused_layout_id`]
 //! and [`foreground_app`] return `None`, [`running_apps`] is empty, [`activate`] returns false,
-//! [`window_bounds`] finds no window and [`session_state`] is [`SessionState::Detached`].
+//! [`window_bounds`] and [`window_layout`] find no window and [`session_state`] is
+//! [`SessionState::Detached`].
+//!
+//! **Fitting a window to a client's screen.** [`window_layout`] reads where the window is and
+//! the work area of its monitor; a maximized or minimized window is [`restore_window`]ed and
+//! read again; [`WindowLayout::fit_to_aspect`] gives the outer rectangle that makes the visible
+//! frame the largest rectangle of the client's aspect in the work area, centred; and, unless
+//! [`WindowLayout::outer_is_near`] says it is there already, [`set_window_rect`] asks for it.
+//! None of these touches the caller's own windows or an elevated app's (for a caller that is
+//! not elevated), and none blocks on a window that has stopped responding.
 //!
 //! **Not here.** App icons (a host that wants them reads them from the executable at
 //! [`AppWindow::exe_path`]); change notifications; whether the display is off or asleep (see
@@ -240,6 +250,161 @@ impl WindowBounds {
         (!self.minimized && self.frame.is_valid()).then_some(self.frame)
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Placing a window
+
+/// `WS_THICKFRAME` (also `WS_SIZEBOX`): the window has a sizing border, so the user can resize
+/// it.
+pub const WS_THICKFRAME: u32 = 0x0004_0000;
+
+/// Where a window is and the room it has, for a host that moves or sizes it (for example to fit
+/// it to a client's screen). Every rectangle is in physical desktop pixels, the pixels a
+/// [`TargetRect`] uses, whatever the calling process's DPI awareness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowLayout {
+    /// The window's outer rectangle (`GetWindowRect`): its frame plus the invisible resize
+    /// borders Windows keeps around it (on Windows 10 and 11, a few pixels left, right and
+    /// below). This is the rectangle [`set_window_rect`] takes.
+    pub outer: TargetRect,
+    /// The window as it is drawn (`DWMWA_EXTENDED_FRAME_BOUNDS`): its title bar, borders and
+    /// content, without the invisible borders and the shadow. What the user sees, and what a
+    /// capture of the window shows. `outer` when the compositor will not say.
+    pub frame: TargetRect,
+    /// The work area of the monitor the window is on (`MonitorFromWindow`, the nearest monitor
+    /// when it is on none; `GetMonitorInfoW`'s `rcWork`): the monitor less the taskbar and any
+    /// docked app bars. For a minimized window, the monitor it was on before.
+    pub work_area: TargetRect,
+    /// That monitor's effective DPI (`GetDpiForMonitor`): 96 at 100 % scaling, 144 at 150 %.
+    /// `None` when Windows will not say.
+    pub monitor_dpi: Option<u32>,
+    /// The window is maximized (`IsZoomed`). Its `outer` then reaches past the work area by the
+    /// invisible borders, and Windows puts it back there on its own, so [`set_window_rect`]
+    /// refuses it: [`restore_window`] first.
+    pub maximized: bool,
+    /// The window is minimized (`IsIconic`). `outer` and `frame` are then wherever Windows
+    /// parks a minimized window, far off every screen; [`restore_window`] first.
+    pub minimized: bool,
+    /// The window has a sizing border (`WS_THICKFRAME`). One without it (a fixed-size dialog,
+    /// many games) is one its app does not expect to be resized: [`set_window_rect`] moves it
+    /// but refuses a new size.
+    pub resizable: bool,
+    /// The window belongs to the calling process. [`restore_window`] and [`set_window_rect`]
+    /// leave such windows alone; a host places its own windows itself.
+    pub own_process: bool,
+    /// The window's process runs at a higher integrity level than the caller: an elevated app,
+    /// for a caller that is not. Windows refuses to move, size or restore such a window for the
+    /// caller, so [`restore_window`] and [`set_window_rect`] return false without trying. False
+    /// when the level cannot be read; the request is then made and Windows decides.
+    pub higher_integrity: bool,
+}
+
+impl WindowLayout {
+    /// Whether [`restore_window`] and [`set_window_rect`] would act on this window at all: it
+    /// is neither the caller's own nor one Windows will not let the caller change.
+    pub fn placeable(&self) -> bool {
+        !self.own_process && !self.higher_integrity
+    }
+
+    /// The outer rectangle that makes the window's visible frame the largest rectangle of the
+    /// aspect `aspect_w`:`aspect_h` that fits in the work area, centred in it: the rectangle a
+    /// host passes to [`set_window_rect`] to fit the window to a client's screen.
+    ///
+    /// The frame is what is fitted, not the outer rectangle: the invisible borders, measured
+    /// side by side as the difference between `outer` and `frame`, are added back around it, so
+    /// they may reach past the work area as they do for a maximized window. Sizes are rounded
+    /// down, so the frame never leaves the work area and its aspect is right to within a pixel.
+    /// The app may still refuse the size (a minimum or maximum size of its own, or a size it
+    /// rounds to its content); read the layout again to see what it took.
+    ///
+    /// `None` when there is nothing to fit or no way to tell what to: an aspect with a zero
+    /// side, a window that is maximized or minimized (the borders are then not the ones it
+    /// will have: restore it, read the layout again, then fit), one that is not
+    /// [`resizable`](Self::resizable), or an empty frame or work area.
+    pub fn fit_to_aspect(&self, aspect_w: u32, aspect_h: u32) -> Option<TargetRect> {
+        if aspect_w == 0
+            || aspect_h == 0
+            || self.maximized
+            || self.minimized
+            || !self.resizable
+            || !self.frame.is_valid()
+            || !self.outer.is_valid()
+            || !self.work_area.is_valid()
+        {
+            return None;
+        }
+        let (aw, ah) = (i64::from(aspect_w), i64::from(aspect_h));
+        let (ww, wh) = (
+            i64::from(self.work_area.width),
+            i64::from(self.work_area.height),
+        );
+        // The largest w x h with w:h = aw:ah inside ww x wh, rounded down.
+        let (w, h) = if ww * ah <= wh * aw {
+            (ww, ww * ah / aw)
+        } else {
+            (wh * aw / ah, wh)
+        };
+        let (w, h) = (w.max(1), h.max(1));
+        let x = i64::from(self.work_area.x) + (ww - w) / 2;
+        let y = i64::from(self.work_area.y) + (wh - h) / 2;
+        // The invisible borders on each side; a frame reported past the outer rectangle (which
+        // Windows does not do) counts as none.
+        let far = |r: &TargetRect| {
+            (
+                i64::from(r.x) + i64::from(r.width),
+                i64::from(r.y) + i64::from(r.height),
+            )
+        };
+        let (outer_right, outer_bottom) = far(&self.outer);
+        let (frame_right, frame_bottom) = far(&self.frame);
+        let left = (i64::from(self.frame.x) - i64::from(self.outer.x)).max(0);
+        let top = (i64::from(self.frame.y) - i64::from(self.outer.y)).max(0);
+        let right = (outer_right - frame_right).max(0);
+        let bottom = (outer_bottom - frame_bottom).max(0);
+        // Every edge must be a coordinate Windows can take.
+        let int = |v: i64| i32::try_from(v).ok();
+        let (out_x, out_y) = (x - left, y - top);
+        let (out_w, out_h) = (w + left + right, h + top + bottom);
+        int(out_x + out_w)?;
+        int(out_y + out_h)?;
+        Some(TargetRect::new(
+            int(out_x)?,
+            int(out_y)?,
+            int(out_w)?,
+            int(out_h)?,
+        ))
+    }
+
+    /// Whether the outer rectangle is already `rect` to within `tolerance` pixels on every edge.
+    /// A host that fits a window each time a client reports its screen checks this first and
+    /// leaves a window that is already fitted alone, so nothing nudges it back and forth by a
+    /// rounding pixel. 2 is a good tolerance.
+    pub fn outer_is_near(&self, rect: &TargetRect, tolerance: u32) -> bool {
+        let edges = |r: &TargetRect| {
+            [
+                i64::from(r.x),
+                i64::from(r.y),
+                i64::from(r.x) + i64::from(r.width),
+                i64::from(r.y) + i64::from(r.height),
+            ]
+        };
+        edges(&self.outer)
+            .into_iter()
+            .zip(edges(rect))
+            .all(|(a, b)| (a - b).abs() <= i64::from(tolerance))
+    }
+}
+
+/// Whether Windows' integrity rule keeps the caller from changing a window
+/// ([`WindowLayout::higher_integrity`]): the integrity level of the window's process (the last
+/// sub-authority of its token's mandatory label, 0x2000 for a standard user's process and 0x3000
+/// for an elevated one) is above the caller's. Unknown on either side is not a refusal.
+pub fn outranks_caller(window_level: Option<u32>, own_level: Option<u32>) -> bool {
+    matches!((window_level, own_level), (Some(window), Some(own)) if window > own)
+}
+
+/// How long [`restore_window`] waits for a window to leave its maximized or minimized state.
+pub const RESTORE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 // ---------------------------------------------------------------------------------------------
 // The session
@@ -604,6 +769,148 @@ pub fn window_bounds(window: WindowId) -> Option<WindowBounds> {
         sys::desktop::client_bounds(window),
         sys::desktop::is_minimized(window),
     ))
+}
+
+/// Where a window is and the room it has: its outer rectangle, its visible frame, its state, and
+/// the work area and DPI of the monitor it is on. See [`WindowLayout`] for each, and
+/// [`WindowLayout::fit_to_aspect`] for fitting it to a client's screen.
+///
+/// Everything is in physical desktop pixels: the frame comes from DWM, which reports physical
+/// pixels to every caller, and the outer rectangle, the monitor and its DPI are read under a
+/// per-monitor-aware thread context for this call alone, as [`window_bounds`] reads the client
+/// area (with the same fallback on a Windows that refuses it).
+///
+/// A poll, and cheap: a dozen calls, none of which sends the window a message, so a window
+/// that has stopped responding cannot stall it. Reading the integrity level of the window's
+/// process opens it and its token for a query.
+///
+/// `None` for a window that has closed, and when Windows has no monitor for it.
+#[cfg(windows)]
+pub fn window_layout(window: WindowId) -> Option<WindowLayout> {
+    if !sys::desktop::is_window(window) {
+        return None;
+    }
+    let rect = |e: [i32; 4]| TargetRect::from_edges(e[0], e[1], e[2], e[3]);
+    let outer = rect(sys::desktop::window_rect(window)?);
+    let monitor = sys::desktop::monitor_of(window)?;
+    let pid = sys::desktop::window_process(window)?;
+    let own_process = pid == sys::desktop::current_process_id();
+    Some(WindowLayout {
+        outer,
+        frame: sys::desktop::frame_bounds(window).map_or(outer, rect),
+        work_area: rect(monitor.work),
+        monitor_dpi: monitor.dpi,
+        maximized: sys::desktop::is_maximized(window),
+        minimized: sys::desktop::is_minimized(window),
+        resizable: sys::desktop::style(window) & WS_THICKFRAME != 0,
+        own_process,
+        higher_integrity: !own_process
+            && outranks_caller(
+                sys::desktop::process_integrity(pid),
+                sys::desktop::own_integrity(),
+            ),
+    })
+}
+
+/// Restores a maximized or minimized window to its normal size and place
+/// (`ShowWindowAsync(SW_RESTORE)`; a second one for a window minimized from maximized, which the
+/// first brings back maximized), and waits up to [`RESTORE_WAIT`] for it to get there. Returns
+/// whether the window is now neither maximized nor minimized; true at once for a window that
+/// already was.
+///
+/// **What it does.** Windows carries out `SW_RESTORE` on the window's own thread, so the
+/// request is posted and this function polls the window's state (`IsZoomed`, `IsIconic`) every
+/// few milliseconds until it changes or the wait runs out. A responsive app restores in a frame
+/// or two. `SW_RESTORE` also activates the window, if Windows lets the window's app take the
+/// foreground; a restored minimized window comes to the front.
+///
+/// **A window that has stopped responding** is refused (false, nothing posted) when Windows
+/// already reports it as hung (`IsHungAppWindow`: no message taken for about five seconds), and
+/// otherwise costs the caller [`RESTORE_WAIT`] at most: the request stays posted and the window
+/// restores when its app wakes, but this returns false. The caller never blocks on the window.
+///
+/// False also, with nothing done, for a window that has closed, one of the caller's own process
+/// and one Windows will not let the caller change ([`WindowLayout::higher_integrity`]).
+#[cfg(windows)]
+pub fn restore_window(window: WindowId) -> bool {
+    let Some(layout) = window_layout(window) else {
+        return false;
+    };
+    if !layout.placeable() {
+        return false;
+    }
+    let state = || {
+        (
+            sys::desktop::is_maximized(window),
+            sys::desktop::is_minimized(window),
+        )
+    };
+    let (maximized, mut from_minimized) = state();
+    if !maximized && !from_minimized {
+        return true;
+    }
+    if sys::desktop::is_hung(window) {
+        return false;
+    }
+    sys::desktop::restore(window);
+    let started = std::time::Instant::now();
+    loop {
+        match state() {
+            (false, false) => return true,
+            // A window minimized from maximized is restored to maximized: once there, restore
+            // it once more.
+            (true, false) if from_minimized => {
+                from_minimized = false;
+                sys::desktop::restore(window);
+            }
+            _ => {}
+        }
+        if started.elapsed() >= RESTORE_WAIT || !sys::desktop::is_window(window) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Moves and sizes a window so its outer rectangle is `rect`, in physical desktop pixels. Returns
+/// whether Windows accepted the request.
+///
+/// **What it does.** `SetWindowPos` with `SWP_NOZORDER | SWP_NOACTIVATE |
+/// SWP_ASYNCWINDOWPOS`: the window keeps its place in the Z order and is not activated, and the
+/// request is posted to the window's thread, so an app that has stopped responding cannot block
+/// the caller (it moves when it wakes). The coordinates are taken under a per-monitor-aware
+/// thread context, as [`window_layout`] reads them.
+///
+/// **The outer rectangle, not the visible frame.** `rect` includes the invisible resize borders
+/// around the window. A caller that wants the visible frame at a given place adds back the
+/// difference between [`WindowLayout::outer`] and [`WindowLayout::frame`] on each side;
+/// [`WindowLayout::fit_to_aspect`] does that.
+///
+/// A true return means the request was posted; the app may still refuse or round the size
+/// (a minimum or maximum size of its own). Read [`window_layout`] again, after a moment, to see
+/// what it took.
+///
+/// False, with nothing done, for an empty `rect`, a window that has closed, one of the
+/// caller's own process, one Windows will not let the caller change
+/// ([`WindowLayout::higher_integrity`]), one that is maximized or minimized
+/// ([`restore_window`] first), and one that is not [`resizable`](WindowLayout::resizable) when
+/// `rect` would change its size (moving it is allowed).
+#[cfg(windows)]
+pub fn set_window_rect(window: WindowId, rect: TargetRect) -> bool {
+    if !rect.is_valid() {
+        return false;
+    }
+    let Some(layout) = window_layout(window) else {
+        return false;
+    };
+    if !layout.placeable() || layout.maximized || layout.minimized {
+        return false;
+    }
+    let resized = rect.width != layout.outer.width || rect.height != layout.outer.height;
+    if resized && !layout.resizable {
+        return false;
+    }
+    sys::desktop::set_window_rect_async(window, [rect.x, rect.y, rect.width, rect.height])
 }
 
 /// Whether the interactive desktop can take input now. A poll, by documented calls only:
@@ -1062,6 +1369,188 @@ mod tests {
         assert_eq!(empty.target(), None);
     }
 
+    /// A restored window on a 1920 x 1080 monitor with a 48-pixel taskbar at the bottom, with
+    /// the invisible borders Windows 11 gives it at 100 %: 7 pixels left, right and below,
+    /// none above.
+    fn placed(frame: TargetRect) -> WindowLayout {
+        WindowLayout {
+            outer: TargetRect::new(frame.x - 7, frame.y, frame.width + 14, frame.height + 7),
+            frame,
+            work_area: TargetRect::new(0, 0, 1920, 1032),
+            monitor_dpi: Some(96),
+            maximized: false,
+            minimized: false,
+            resizable: true,
+            own_process: false,
+            higher_integrity: false,
+        }
+    }
+
+    /// The frame `fit_to_aspect`'s outer rectangle gives the window `layout` describes.
+    fn fitted_frame(layout: &WindowLayout, outer: TargetRect) -> TargetRect {
+        TargetRect::new(
+            outer.x + (layout.frame.x - layout.outer.x),
+            outer.y + (layout.frame.y - layout.outer.y),
+            outer.width - (layout.outer.width - layout.frame.width),
+            outer.height - (layout.outer.height - layout.frame.height),
+        )
+    }
+
+    #[test]
+    fn fit_fills_the_height_for_a_narrower_aspect() {
+        let layout = placed(TargetRect::new(300, 200, 800, 600));
+        // 4:3 in 1920 x 1032: the height decides, 1376 x 1032, centred across.
+        let outer = layout.fit_to_aspect(4, 3).unwrap();
+        let frame = fitted_frame(&layout, outer);
+        assert_eq!(frame, TargetRect::new(272, 0, 1376, 1032));
+        // The invisible borders go back around it: past the work area below, as when maximized.
+        assert_eq!(outer, TargetRect::new(265, 0, 1390, 1039));
+        // A tablet's screen in portrait.
+        let portrait = fitted_frame(&layout, layout.fit_to_aspect(3, 4).unwrap());
+        assert_eq!(portrait, TargetRect::new(573, 0, 774, 1032));
+    }
+
+    #[test]
+    fn fit_fills_the_width_for_a_wider_aspect() {
+        let layout = placed(TargetRect::new(10, 10, 640, 480));
+        // 21:9 in 1920 x 1032: the width decides, 1920 x 822 (822.86 rounded down).
+        let frame = fitted_frame(&layout, layout.fit_to_aspect(21, 9).unwrap());
+        assert_eq!(frame, TargetRect::new(0, 105, 1920, 822));
+        // An aspect exactly the work area's fills it.
+        let full = fitted_frame(&layout, layout.fit_to_aspect(1920, 1032).unwrap());
+        assert_eq!(full, layout.work_area);
+    }
+
+    #[test]
+    fn fit_keeps_the_aspect_and_stays_in_the_work_area() {
+        let mut layout = placed(TargetRect::new(0, 0, 500, 500));
+        for work in [
+            TargetRect::new(0, 0, 1920, 1032),
+            TargetRect::new(-2560, -200, 2560, 1400),
+            TargetRect::new(1920, 0, 1080, 1872),
+            TargetRect::new(0, 0, 1366, 728),
+        ] {
+            layout.work_area = work;
+            for (aw, ah) in [(4, 3), (3, 4), (16, 10), (2732, 2048), (19, 9), (1, 1)] {
+                let frame = fitted_frame(&layout, layout.fit_to_aspect(aw, ah).unwrap());
+                assert_eq!(frame.clipped_to(&work), frame, "{work:?} {aw}:{ah}");
+                // One side fills the work area and the other is within a pixel of the aspect.
+                assert!(frame.width == work.width || frame.height == work.height);
+                let exact = f64::from(frame.width) * f64::from(ah) / f64::from(aw);
+                assert!((f64::from(frame.height) - exact).abs() < 1.0 + f64::EPSILON);
+                // Centred, to within the half pixel an odd difference leaves.
+                let gap_left = frame.x - work.x;
+                let gap_right = work.x + work.width - (frame.x + frame.width);
+                let gap_top = frame.y - work.y;
+                let gap_bottom = work.y + work.height - (frame.y + frame.height);
+                assert!((gap_left - gap_right).abs() <= 1 && (gap_top - gap_bottom).abs() <= 1);
+            }
+        }
+    }
+
+    #[test]
+    fn fit_uses_the_borders_the_window_has() {
+        // A window that draws its own frame has no invisible borders.
+        let mut layout = placed(TargetRect::new(0, 0, 500, 500));
+        layout.outer = layout.frame;
+        assert_eq!(
+            layout.fit_to_aspect(4, 3),
+            Some(TargetRect::new(272, 0, 1376, 1032))
+        );
+        // At 150 % the borders are wider: 11 pixels.
+        let mut scaled = placed(TargetRect::new(100, 100, 900, 700));
+        scaled.outer = TargetRect::new(89, 100, 922, 711);
+        let outer = scaled.fit_to_aspect(4, 3).unwrap();
+        assert_eq!(outer, TargetRect::new(261, 0, 1398, 1043));
+        assert_eq!(
+            fitted_frame(&scaled, outer),
+            TargetRect::new(272, 0, 1376, 1032)
+        );
+    }
+
+    #[test]
+    fn fit_refuses_what_it_cannot_tell() {
+        let layout = placed(TargetRect::new(300, 200, 800, 600));
+        assert_eq!(layout.fit_to_aspect(0, 3), None);
+        assert_eq!(layout.fit_to_aspect(4, 0), None);
+        for changed in [
+            WindowLayout {
+                maximized: true,
+                ..layout
+            },
+            WindowLayout {
+                minimized: true,
+                ..layout
+            },
+            WindowLayout {
+                resizable: false,
+                ..layout
+            },
+            WindowLayout {
+                work_area: TargetRect::new(0, 0, 0, 1032),
+                ..layout
+            },
+            WindowLayout {
+                frame: TargetRect::new(0, 0, 10, 0),
+                ..layout
+            },
+        ] {
+            assert_eq!(changed.fit_to_aspect(4, 3), None, "{changed:?}");
+        }
+        // A rectangle Windows could not take is no answer either.
+        let far = WindowLayout {
+            work_area: TargetRect::new(i32::MAX - 100, 0, 100, 100),
+            ..layout
+        };
+        assert_eq!(far.fit_to_aspect(1, 1), None);
+        // An aspect so extreme it rounds to nothing still gives a pixel.
+        let thin = fitted_frame(&layout, layout.fit_to_aspect(1, u32::MAX).unwrap());
+        assert_eq!((thin.width, thin.height), (1, 1032));
+    }
+
+    #[test]
+    fn a_fitted_window_is_left_alone() {
+        let layout = placed(TargetRect::new(272, 0, 1376, 1032));
+        let target = layout.fit_to_aspect(4, 3).unwrap();
+        assert_eq!(target, layout.outer);
+        assert!(layout.outer_is_near(&target, 0));
+        let nudged = TargetRect::new(target.x + 2, target.y - 1, target.width - 2, target.height);
+        assert!(layout.outer_is_near(&nudged, 2));
+        assert!(!layout.outer_is_near(&nudged, 1));
+        // The far edge counts: same origin, another size.
+        let wider = TargetRect::new(target.x, target.y, target.width + 3, target.height);
+        assert!(!layout.outer_is_near(&wider, 2));
+    }
+
+    #[test]
+    fn placeable_windows() {
+        let layout = placed(TargetRect::new(0, 0, 500, 500));
+        assert!(layout.placeable());
+        assert!(
+            !WindowLayout {
+                own_process: true,
+                ..layout
+            }
+            .placeable()
+        );
+        assert!(
+            !WindowLayout {
+                higher_integrity: true,
+                ..layout
+            }
+            .placeable()
+        );
+        // Medium (0x2000) under high (0x3000): an elevated app, for a caller that is not.
+        assert!(outranks_caller(Some(0x3000), Some(0x2000)));
+        assert!(!outranks_caller(Some(0x2000), Some(0x2000)));
+        assert!(!outranks_caller(Some(0x2000), Some(0x3000)));
+        assert!(!outranks_caller(Some(0x1000), Some(0x2000)));
+        // Unknown on either side: the request is made and Windows decides.
+        assert!(!outranks_caller(None, Some(0x2000)));
+        assert!(!outranks_caller(Some(0x4000), None));
+        assert_eq!(WS_THICKFRAME, 0x0004_0000);
+    }
+
     #[test]
     fn versions() {
         assert_eq!(format_version(10, 0, 26200), "10.0.26200");
@@ -1143,6 +1632,38 @@ mod tests {
             }
             assert_eq!(window_bounds(WindowId(0)), None);
             assert_eq!(window_bounds(no_window()), None);
+        }
+
+        #[test]
+        fn window_layout_of_listed_windows() {
+            for app in running_apps() {
+                let layout = window_layout(app.window);
+                println!("  {:?} {layout:?}", app.title);
+                let Some(layout) = layout else { continue };
+                assert!(layout.work_area.is_valid(), "{:?}", app.title);
+                assert_eq!(layout.minimized, app.minimized, "{:?}", app.title);
+                if !layout.minimized {
+                    // The visible frame lies inside the outer rectangle.
+                    assert_eq!(
+                        layout.frame.clipped_to(&layout.outer),
+                        layout.frame,
+                        "{:?}",
+                        app.title
+                    );
+                }
+                assert_eq!(layout.own_process, app.pid == std::process::id());
+            }
+            assert_eq!(window_layout(WindowId(0)), None);
+            assert_eq!(window_layout(no_window()), None);
+        }
+
+        #[test]
+        fn placement_refuses_a_window_that_does_not_exist() {
+            let rect = TargetRect::new(0, 0, 640, 480);
+            assert!(!restore_window(WindowId(0)));
+            assert!(!set_window_rect(WindowId(0), rect));
+            assert!(!restore_window(no_window()));
+            assert!(!set_window_rect(no_window(), rect));
         }
 
         /// A value that names no window now, as Windows itself says (`IsWindow`), rather than

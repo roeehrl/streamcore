@@ -11,7 +11,8 @@
 //! long and prints a line whenever the foreground app, the focused layout or the session's state
 //! changes (switch windows, switch layouts, lock the workstation). `--activate <n>` asks Windows
 //! to bring the n-th listed window to the foreground and prints whether it agreed; it is the one
-//! thing here that changes anything. `--out <path>` writes the same lines to a file, for a
+//! thing here that changes anything. (`examples/placement.rs` checks moving and sizing windows,
+//! on windows it opens itself.) `--out <path>` writes the same lines to a file, for a
 //! launch with no console.
 //!
 //! Run from a service or over SSH there is no interactive desktop, and it says so: no foreground
@@ -126,6 +127,22 @@ mod show {
                     "     native id {:#x}, no bounds",
                     app.window.native_id()
                 )),
+            }
+            if let Some(layout) = desktop::window_layout(app.window) {
+                out.line(&format!(
+                    "     outer {:?}, work area {:?}, dpi {:?}{}{}{}{}",
+                    layout.outer,
+                    layout.work_area,
+                    layout.monitor_dpi,
+                    if layout.maximized { ", maximized" } else { "" },
+                    if layout.resizable { "" } else { ", fixed size" },
+                    if layout.own_process { ", own" } else { "" },
+                    if layout.higher_integrity {
+                        ", elevated"
+                    } else {
+                        ""
+                    },
+                ));
             }
         }
     }

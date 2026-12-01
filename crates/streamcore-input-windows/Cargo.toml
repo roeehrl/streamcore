@@ -12,7 +12,8 @@ streamcore-input = { path = "../streamcore-input" }
 
 # Win32_System_DataExchange, Win32_System_LibraryLoader and Win32_System_Memory are for
 # examples/selftest.rs only (the clipboard and its window). Wdk_System_SystemServices is for
-# RtlGetVersion alone (`desktop::os_version`).
+# RtlGetVersion alone (`desktop::os_version`). Win32_Security is for the integrity level of a
+# window's process (`desktop::window_layout`).
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Wdk_System_SystemServices",
@@ -20,6 +21,7 @@ windows = { workspace = true, features = [
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
