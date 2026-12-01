@@ -656,7 +656,8 @@ Desktop Duplication or GDI (on their own thread) when WGC shows nothing, and dua
   refused, `MF_E_UNSUPPORTED_*` and the like). Any other failure of a hardware MFT that exists
   (a driver error, a session limit while the previous session is still being released) is tried
   once more after the factory's closing sessions have been waited for (at most 750 ms), when that
-  second round fits in the stream's bound on a create (`create_bound_ns`, keeping 500 ms for the
+  second round fits in the stream's bound on a create (`create_bound_ns`, which a host that changes it
+  must also give the factory with `MfEncoderFactory::set_create_bound`; keeping 500 ms for the
   software encoder and counting the second round as up to twice the first); if it does not fit,
   or fails again, the software encoder is created as a stopgap, so the host still gets a picture,
   and that session ends itself after 15 s (then 30, 60, 120, at most 240 s in a row) with a

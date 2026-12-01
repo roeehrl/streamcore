@@ -1569,6 +1569,7 @@ fn apply_rate(
     let mean_key = &CODECAPI_AVEncCommonMeanBitRate;
     let mut refused = Vec::new();
     let mut mean_asked = None;
+    let mut mean_refused = false;
     let after = software::change_rate(now, mean, new_peak, |value, v| {
         let (key, name) = match value {
             software::RateValue::Mean => {
@@ -1580,6 +1581,7 @@ fn apply_rate(
         match set_codec_value(api, key, v) {
             Ok(()) => true,
             Err(e) => {
+                mean_refused |= value == software::RateValue::Mean;
                 refused.push(format!("{name} {v} refused: {e}"));
                 false
             }
@@ -1593,7 +1595,7 @@ fn apply_rate(
     if let (Some(p), Some(old)) = (new_peak, now.peak)
         && after.peak != Some(p)
         && !software::peak_before_mean(now.mean, mean)
-        && after.mean != mean
+        && mean_refused
     {
         refused.push(format!(
             "AVEncCommonMaxBitRate {p} not set, left at {old}: the lower mean was refused"

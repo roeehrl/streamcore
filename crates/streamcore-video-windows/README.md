@@ -63,8 +63,8 @@ encoder exists. `win::probe::run` is the bench's full probe, which also times th
   - any other failure of a hardware MFT that exists (a driver error, a session limit while the
     previous session is still being released) is retried once, after the factory's closing
     sessions have been waited for (at most 750 ms), when the second round fits in the stream's
-    bound on a create (`MfEncoderFactory::set_create_bound`, 3 s by default; 500 ms is kept for
-    the software encoder). If it does not fit, or fails again, the software encoder is
+    bound on a create (3 s by default; a host that changes `create_bound_ns` must pass the same
+    value to `MfEncoderFactory::set_create_bound`; 500 ms is kept for the software encoder). If it does not fit, or fails again, the software encoder is
     a stopgap (`Failed`), so the host still has a picture; that session ends itself after
     `software::hardware_retry_delay` (15 s, doubling to at most 240 s while it keeps
     happening) with a recoverable session failure, and the stream's rebuild tries hardware

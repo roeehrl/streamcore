@@ -184,9 +184,11 @@ impl MfEncoderFactory {
         })
     }
 
-    /// The stream's bound on a create (`StreamTimings::create_bound_ns`), for a host that
-    /// changes it from the default: a create fits its hardware retry inside it, so the software
-    /// stopgap still arrives in time.
+    /// The stream's bound on a create (`StreamTimings::create_bound_ns`). A host that changes
+    /// that bound from its default must call this with the same value: a create fits its
+    /// hardware retry inside it, so the software stopgap still arrives in time, and a factory
+    /// left at the 3 s default under a shorter bound lets the retry run past it (the stream
+    /// then times the create out instead of getting software).
     pub fn set_create_bound(&self, bound: Duration) {
         *lock(&self.create_bound) = bound;
     }
@@ -298,7 +300,11 @@ impl EncoderFactory for MfEncoderFactory {
             return Err(MediaError::Unsupported);
         }
         // The stream stops waiting at this point; the hardware retry is fitted before it.
-        let deadline = Instant::now() + *lock(&self.create_bound);
+        let now = Instant::now();
+        // A bound too large to add (`Duration::MAX`) means no bound worth fitting into.
+        let deadline = now
+            .checked_add(*lock(&self.create_bound))
+            .unwrap_or(now + Duration::from_secs(3600));
         // The executor's helper thread: join the process MTA for the MFT's lifetime calls.
         let _apartment = Apartment::mta().map_err(|_| MediaError::Internal)?;
         let (rate_control, peak) = *lock(&self.rate_control);
@@ -447,9 +453,10 @@ impl Inner {
     /// gives the credit back: the MFT did not take the input and sends no new `NeedInput` for it.
     fn feed(&self, input: &Input, time: i64) -> bool {
         if input.keyframe && self.encoder.force_keyframe().is_err() {
-            lock(&self.stats)
-                .errors
-                .push("AVEncVideoForceKeyFrame refused".into());
+            push_errors(
+                &mut lock(&self.stats).errors,
+                ["AVEncVideoForceKeyFrame refused".to_owned()],
+            );
         }
         match self.encoder.process_input(&input.sample) {
             Ok(()) => {
@@ -514,9 +521,10 @@ impl Inner {
             self.drop_frame(m, DropReason::NoOutput);
         }
         let Some(meta) = meta else {
-            lock(&self.stats)
-                .errors
-                .push(format!("output with unknown time {}", out.time_100ns));
+            push_errors(
+                &mut lock(&self.stats).errors,
+                [format!("output with unknown time {}", out.time_100ns)],
+            );
             return;
         };
         let h3 = lock(&self.accepted).remove(&meta.seq);
