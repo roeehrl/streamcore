@@ -661,8 +661,9 @@ pub fn foreground_app() -> Option<ForegroundApp> {
 ///
 /// What that leaves out: the shell's own desktop window ("Program Manager"), windows on other
 /// virtual desktops and suspended packaged apps (both are
-/// cloaked), tool windows, owned dialogs (their owner is listed), windows with no title, and
-/// every window of another session or desktop. The caller's own windows are listed like any
+/// cloaked), tool windows, owned dialogs (their owner is listed), windows with no title, a
+/// window that is not minimized but has no area (a system host's placeholder, which Alt+Tab
+/// does not show either), and every window of another session or desktop. The caller's own windows are listed like any
 /// other; filter by [`AppWindow::pid`] to leave them out.
 ///
 /// A packaged (UWP) app's window belongs to a shared frame host process. For those the app's own
@@ -690,13 +691,17 @@ pub fn running_apps() -> Vec<AppWindow> {
             if !is_switcher_window(&facts) {
                 return None;
             }
+            let minimized = sys::desktop::is_minimized(window);
+            if !minimized && window_bounds(window).is_some_and(|b| !b.frame.is_valid()) {
+                return None;
+            }
             let (pid, exe_path) = window_process(window)?;
             Some(AppWindow {
                 window,
                 pid,
                 exe_path,
                 title,
-                minimized: sys::desktop::is_minimized(window),
+                minimized,
             })
         })
         .collect()
