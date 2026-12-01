@@ -1,16 +1,17 @@
 //! Reading the desktop: top-level windows and their processes, where a window is and the
 //! monitor it is on, the session's desktops and the Windows version; and the few requests that
-//! change a window (bring it to the foreground, restore it, move and size it). Every function takes and returns plain values; a [`WindowId`] is a window
-//! handle kept as a number, and a stale one only makes the calls here find nothing.
+//! change a window (bring it to the foreground, restore it, move and size it). Every function
+//! takes and returns plain values; a [`WindowId`] is a window handle kept as a number, and a
+//! stale one only makes the calls here find nothing.
 
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 
-use crate::desktop::WindowId;
+use crate::desktop::{DpiAwareness, IntegrityRead, RectSpace, WindowId};
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, LPARAM, POINT, RECT,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, LPARAM, POINT, RECT,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
@@ -37,15 +38,18 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
-    SetThreadDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_SYSTEM_AWARE,
+    DPI_AWARENESS_CONTEXT_UNAWARE, DPI_AWARENESS_PER_MONITOR_AWARE, DPI_AWARENESS_SYSTEM_AWARE,
+    DPI_AWARENESS_UNAWARE, GetAwarenessFromDpiAwarenessContext, GetDpiForMonitor, GetDpiForSystem,
+    GetDpiForWindow, GetWindowDpiAwarenessContext, MDT_EFFECTIVE_DPI,
+    PhysicalToLogicalPointForPerMonitorDPI, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetClientRect,
     GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, InternalGetWindowText, IsHungAppWindow, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowPos, ShowWindowAsync,
+    IsWindowVisible, IsZoomed, SET_WINDOW_POS_FLAGS, SW_RESTORE, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
 };
 use windows::core::{BOOL, PWSTR, w};
 
@@ -204,20 +208,30 @@ pub fn frame_bounds(window: WindowId) -> Option<[i32; 4]> {
 /// instead. If that is refused too the thread's context stays as it is, and `read` works in
 /// whatever units the calling thread already uses.
 fn in_physical_pixels<T>(read: impl FnOnce() -> T) -> T {
+    in_context(
+        &[
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
+        ],
+        |_| read(),
+    )
+}
+
+/// Runs `run` with the calling thread in the first of `contexts` Windows accepts, and puts the
+/// thread's own context back before returning. `run` is told whether one was accepted; if none
+/// was, the thread's context stays as it is.
+fn in_context<T>(contexts: &[DPI_AWARENESS_CONTEXT], run: impl FnOnce(bool) -> T) -> T {
     let mut before = DPI_AWARENESS_CONTEXT::default();
-    for context in [
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
-    ] {
+    for context in contexts {
         // SAFETY: changes only the calling thread's DPI awareness context and returns the one
         // it had (null when the context asked for is refused, and then nothing changed); a
         // context that was replaced is restored below on every path.
-        before = unsafe { SetThreadDpiAwarenessContext(context) };
+        before = unsafe { SetThreadDpiAwarenessContext(*context) };
         if !before.is_invalid() {
             break;
         }
     }
-    let value = read();
+    let value = run(!before.is_invalid());
     if !before.is_invalid() {
         // SAFETY: restores the context this thread had before this function changed it.
         unsafe { SetThreadDpiAwarenessContext(before) };
@@ -259,6 +273,57 @@ pub fn window_rect(window: WindowId) -> Option<[i32; 4]> {
         // window.
         unsafe { GetWindowRect(handle(window), &mut rect) }.ok()?;
         Some([rect.left, rect.top, rect.right, rect.bottom])
+    })
+}
+
+/// The window's outer size (`GetWindowRect`) in whatever units the calling thread uses, with no
+/// change of DPI context: for telling a window with no area, which has none in any units.
+/// `None` for a window that is gone.
+pub fn outer_size_unscaled(window: WindowId) -> Option<(i64, i64)> {
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a live RECT the call writes; it fails for a handle that names no window.
+    unsafe { GetWindowRect(handle(window), &mut rect) }.ok()?;
+    Some((
+        i64::from(rect.right) - i64::from(rect.left),
+        i64::from(rect.bottom) - i64::from(rect.top),
+    ))
+}
+
+/// The DPI awareness the window was created with (`GetWindowDpiAwarenessContext`,
+/// `GetAwarenessFromDpiAwarenessContext`), whatever the calling thread's. `None` for a window
+/// that is gone or an awareness Windows does not name.
+pub fn window_awareness(window: WindowId) -> Option<DpiAwareness> {
+    // SAFETY: a query on a window handle; null for one that names no window.
+    let context = unsafe { GetWindowDpiAwarenessContext(handle(window)) };
+    if context.is_invalid() {
+        return None;
+    }
+    // SAFETY: `context` is the valid context Windows returned above.
+    match unsafe { GetAwarenessFromDpiAwarenessContext(context) } {
+        DPI_AWARENESS_UNAWARE => Some(DpiAwareness::Unaware),
+        DPI_AWARENESS_SYSTEM_AWARE => Some(DpiAwareness::SystemAware),
+        DPI_AWARENESS_PER_MONITOR_AWARE => Some(DpiAwareness::PerMonitorAware),
+        _ => None,
+    }
+}
+
+/// The DPI the window is drawn for (`GetDpiForWindow`): 96 for a DPI-unaware window, the system
+/// DPI of its process for a system-aware one, its monitor's for a per-monitor-aware one. `None`
+/// for a window that is gone.
+pub fn window_dpi(window: WindowId) -> Option<u32> {
+    // SAFETY: a query on a window handle; 0 for one that names no window.
+    let dpi = unsafe { GetDpiForWindow(handle(window)) };
+    (dpi != 0).then_some(dpi)
+}
+
+/// The system DPI of the calling process: what a system-aware thread of this process scales by
+/// (`GetDpiForSystem`, read under a system-aware thread context). `None` when Windows refuses
+/// that context.
+pub fn system_dpi() -> Option<u32> {
+    in_context(&[DPI_AWARENESS_CONTEXT_SYSTEM_AWARE], |switched| {
+        // SAFETY: the call takes no arguments.
+        let dpi = switched.then(|| unsafe { GetDpiForSystem() })?;
+        (dpi != 0).then_some(dpi)
     })
 }
 
@@ -326,27 +391,84 @@ pub fn monitor_of(window: WindowId) -> Option<MonitorArea> {
     })
 }
 
-/// `SetWindowPos` with `SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS`: moves and sizes the
-/// window to `[x, y, width, height]` in physical desktop pixels (the coordinates are taken under
-/// a per-monitor-aware thread context). For another thread's window the request is posted to
-/// that thread, so the caller never waits for it. Whether Windows accepted the request.
-pub fn set_window_rect_async(window: WindowId, rect: [i32; 4]) -> bool {
-    in_physical_pixels(|| {
-        // SAFETY: a request on a window handle with plain values; it fails for a handle that
-        // names no window, or one Windows does not let this process move.
-        unsafe {
-            SetWindowPos(
-                handle(window),
-                None,
-                rect[0],
-                rect[1],
-                rect[2],
-                rect[3],
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-            )
+/// `SetWindowPos` with `SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS` (and `SWP_NOSIZE`
+/// when `keep_size`): moves and sizes the window to `[x, y, width, height]`, given in physical
+/// desktop pixels. For another thread's window the request is posted to that thread, so the
+/// caller never waits for it. Whether Windows accepted the request.
+///
+/// `space` says in which coordinates the request is made (see [`RectSpace`]):
+/// [`Physical`](RectSpace::Physical) under a per-monitor-aware thread context, as given;
+/// [`Logical`](RectSpace::Logical) under the window's own awareness, with both corners converted
+/// to the window's logical coordinates first (`PhysicalToLogicalPointForPerMonitorDPI`, which
+/// uses the window's transform whatever the caller's awareness). False, with nothing done, when
+/// Windows refuses that context or the conversion.
+pub fn set_window_rect_async(
+    window: WindowId,
+    rect: [i32; 4],
+    space: RectSpace,
+    keep_size: bool,
+) -> bool {
+    let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    if keep_size {
+        flags |= SWP_NOSIZE;
+    }
+    match space {
+        RectSpace::Physical => in_physical_pixels(|| set_window_pos(window, rect, flags)),
+        RectSpace::Logical(awareness) => {
+            let context = match awareness {
+                DpiAwareness::Unaware => DPI_AWARENESS_CONTEXT_UNAWARE,
+                DpiAwareness::SystemAware => DPI_AWARENESS_CONTEXT_SYSTEM_AWARE,
+                // Its logical coordinates are physical ones.
+                DpiAwareness::PerMonitorAware => {
+                    return in_physical_pixels(|| set_window_pos(window, rect, flags));
+                }
+            };
+            in_context(&[context], |switched| {
+                let far = (
+                    rect[0].saturating_add(rect[2]),
+                    rect[1].saturating_add(rect[3]),
+                );
+                let (Some(near), Some(far)) = (
+                    to_logical(window, (rect[0], rect[1])),
+                    to_logical(window, far),
+                ) else {
+                    return false;
+                };
+                let size = [far.0 - near.0, far.1 - near.1];
+                switched
+                    && size[0] > 0
+                    && size[1] > 0
+                    && set_window_pos(window, [near.0, near.1, size[0], size[1]], flags)
+            })
         }
-        .is_ok()
-    })
+    }
+}
+
+/// A point in physical desktop pixels as the window's logical coordinates.
+fn to_logical(window: WindowId, (x, y): (i32, i32)) -> Option<(i32, i32)> {
+    let mut point = POINT { x, y };
+    // SAFETY: `point` is a live POINT the call reads and writes; it fails for a handle that
+    // names no window.
+    unsafe { PhysicalToLogicalPointForPerMonitorDPI(Some(handle(window)), &mut point) }
+        .as_bool()
+        .then_some((point.x, point.y))
+}
+
+fn set_window_pos(window: WindowId, rect: [i32; 4], flags: SET_WINDOW_POS_FLAGS) -> bool {
+    // SAFETY: a request on a window handle with plain values; it fails for a handle that names
+    // no window, or one Windows does not let this process move.
+    unsafe {
+        SetWindowPos(
+            handle(window),
+            None,
+            rect[0],
+            rect[1],
+            rect[2],
+            rect[3],
+            flags,
+        )
+    }
+    .is_ok()
 }
 
 /// The calling process's ID.
@@ -357,12 +479,15 @@ pub fn current_process_id() -> u32 {
 
 /// The integrity level of a process's token: the last sub-authority of its mandatory label's
 /// SID (`SECURITY_MANDATORY_MEDIUM_RID` 0x2000 for a standard user's process, `_HIGH_RID`
-/// 0x3000 for an elevated one). `None` when the token cannot be read.
-fn token_integrity(process: HANDLE) -> Option<u32> {
+/// 0x3000 for an elevated one). [`IntegrityRead::Denied`] when Windows refuses the token
+/// (which it does a standard user's process for an elevated one's).
+fn token_integrity(process: HANDLE) -> IntegrityRead {
     let mut token = HANDLE::default();
     // SAFETY: `process` is a process handle the caller holds open (or the current process's
     // pseudo-handle); `token` is a live HANDLE the call writes, closed below.
-    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.ok()?;
+    if let Err(error) = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } {
+        return read_failure(&error);
+    }
     // A TOKEN_MANDATORY_LABEL and its SID: 16 bytes and at most 68. u64s for the alignment.
     let mut buffer = [0u64; 16];
     let mut written = 0u32;
@@ -392,14 +517,28 @@ fn token_integrity(process: HANDLE) -> Option<u32> {
     });
     // SAFETY: `token` was opened above and is closed exactly once.
     let _ = unsafe { CloseHandle(token) };
-    level
+    level.map_or(IntegrityRead::Failed, IntegrityRead::Level)
 }
 
-/// The integrity level of a process (see [`token_integrity`]), opened with the least access
-/// that allows it. `None` when it cannot be read.
-pub fn process_integrity(pid: u32) -> Option<u32> {
+/// What a refused open means for reading an integrity level.
+fn read_failure(error: &windows::core::Error) -> IntegrityRead {
+    if error.code() == ERROR_ACCESS_DENIED.to_hresult() {
+        IntegrityRead::Denied
+    } else {
+        IntegrityRead::Failed
+    }
+}
+
+/// The integrity level of a process (see [`token_integrity`]). The process is opened with
+/// `PROCESS_QUERY_LIMITED_INFORMATION`, which Windows grants across integrity levels; its token
+/// with `TOKEN_QUERY`, which it usually does not grant a standard user's process for an elevated
+/// one's ([`IntegrityRead::Denied`]).
+pub fn process_integrity(pid: u32) -> IntegrityRead {
     // SAFETY: opens a process by ID with query-only access; the handle is closed below.
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let process = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(process) => process,
+        Err(error) => return read_failure(&error),
+    };
     let level = token_integrity(process);
     // SAFETY: `process` was opened above and is closed exactly once.
     let _ = unsafe { CloseHandle(process) };
@@ -409,7 +548,10 @@ pub fn process_integrity(pid: u32) -> Option<u32> {
 /// The integrity level of the calling process.
 pub fn own_integrity() -> Option<u32> {
     // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no closing.
-    token_integrity(unsafe { GetCurrentProcess() })
+    match token_integrity(unsafe { GetCurrentProcess() }) {
+        IntegrityRead::Level(level) => Some(level),
+        IntegrityRead::Denied | IntegrityRead::Failed => None,
+    }
 }
 
 /// The window's extended style (`GWL_EXSTYLE`); 0 for a window that is gone.
@@ -418,10 +560,17 @@ pub fn ex_style(window: WindowId) -> u32 {
     unsafe { GetWindowLongW(handle(window), GWL_EXSTYLE) as u32 }
 }
 
+/// The window's owner (`GW_OWNER`), if it has one.
+pub fn owner(window: WindowId) -> Option<WindowId> {
+    // SAFETY: a query on a window handle; an error (or null) when there is no owner.
+    unsafe { GetWindow(handle(window), GW_OWNER) }
+        .ok()
+        .and_then(id)
+}
+
 /// The window has an owner window.
 pub fn has_owner(window: WindowId) -> bool {
-    // SAFETY: a query on a window handle; an error (or null) when there is no owner.
-    unsafe { GetWindow(handle(window), GW_OWNER) }.is_ok_and(|owner| !owner.is_invalid())
+    owner(window).is_some()
 }
 
 /// The process of the packaged app shown inside a frame host's window: the process of the

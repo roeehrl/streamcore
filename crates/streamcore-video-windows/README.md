@@ -146,7 +146,9 @@ encoder exists. `win::probe::run` is the bench's full probe, which also times th
   `InvalidSettings` for an id that is no handle or a window WGC will not capture, and
   `SourceGone` for a window that has closed. `enumerate()` lists displays only: which windows to
   offer is a rule about the desktop, and a host takes that list from the input crate's
-  `desktop::running_apps`.
+  `desktop::running_apps`, capturing each entry's `content` window (the entry's own window,
+  except for a legacy app whose taskbar window has no area and shows itself in a window it
+  owns).
   - *The picture* is the window as the compositor draws it, frame and client area (the
     rectangle `DWMWA_EXTENDED_FRAME_BOUNDS` reports), without whatever is in front of it. Menus,
     tooltips and dialogs are top-level windows of their own and are not in it.
@@ -169,12 +171,13 @@ encoder exists. `win::probe::run` is the bench's full probe, which also times th
     (`DWMWA_EXTENDED_FRAME_BOUNDS`, the rectangle the capture shows), whether it is maximized,
     minimized or resizable (`WS_THICKFRAME`), and the work area and DPI of its monitor, all in
     physical pixels. `restore_window(id)` takes a maximized or minimized window back to its
-    normal size (`SW_RESTORE`, waiting up to 500 ms; at once false for a window Windows reports
-    as hung). `WindowLayout::fit_to_aspect(w, h)` gives the outer rectangle that makes the
+    normal size (`SW_RESTORE`, sleeping on the caller up to 500 ms, so not on a UI or stream
+    thread; at once false for a window Windows reports as hung). `WindowLayout::fit_to_aspect(w, h)` gives the outer rectangle that makes the
     visible frame the largest `w`:`h` rectangle in the work area, centred, with the invisible
     borders added back; `outer_is_near` tells a window that is already there, so a repeated fit
     leaves it alone; and `set_window_rect(id, rect)` asks for it (`SetWindowPos` with
-    `SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS`, so a hung app cannot block the host).
+    `SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS`, so a hung app cannot block the host;
+    for a DPI-unaware or system-aware window, in the window's own logical coordinates).
     They refuse the host's own windows, an elevated app's windows for a host that is not
     elevated, and a new size for a window without a sizing border.
   - *Closing* the window raises the item's `Closed`: `source_gone(SourceGone::Closed)`, once.

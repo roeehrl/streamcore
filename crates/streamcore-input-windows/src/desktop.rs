@@ -5,7 +5,9 @@
 //! version.
 //!
 //! Every function here is safe to call from any thread and injects nothing: none of them needs
-//! the [`InputLease`](crate::InputLease). They are polls. Nothing here registers for a
+//! the [`InputLease`](crate::InputLease). They are polls, and all but one return at once:
+//! [`restore_window`] waits up to [`RESTORE_WAIT`] for the window to get there, so call it (and
+//! the fitting sequence below) from a worker thread, never from a UI or stream thread. Nothing here registers for a
 //! notification, because the notifications Windows offers for these need a window and a message
 //! loop, which is the host's to own.
 //!
@@ -25,7 +27,8 @@
 //! frame the largest rectangle of the client's aspect in the work area, centred; and, unless
 //! [`WindowLayout::outer_is_near`] says it is there already, [`set_window_rect`] asks for it.
 //! None of these touches the caller's own windows or an elevated app's (for a caller that is
-//! not elevated), and none blocks on a window that has stopped responding.
+//! not elevated), and none waits on a window that has stopped responding for longer than
+//! [`RESTORE_WAIT`].
 //!
 //! **Not here.** App icons (a host that wants them reads them from the executable at
 //! [`AppWindow::exe_path`]); change notifications; whether the display is off or asleep (see
@@ -124,6 +127,12 @@ pub struct AppWindow {
     pub title: String,
     /// The window is minimized. [`activate`] restores it.
     pub minimized: bool,
+    /// The window that shows the app: the one to capture, to read [`window_bounds`] and
+    /// [`window_layout`] of, and to place. It is `window` itself, except for an app whose
+    /// switcher entry is a window with no area of its own (see [`entry_content`]): then it is
+    /// the window that entry owns and shows, and `window` stays the one to [`activate`] (as
+    /// the taskbar does). For such an app [`ForegroundApp::window`] is usually this window.
+    pub content: WindowId,
 }
 
 impl AppWindow {
@@ -210,6 +219,54 @@ pub fn is_switcher_window(facts: &WindowFacts) -> bool {
     !facts.owned && facts.ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) == 0
 }
 
+/// A window that a listed window with no area owns, as [`entry_content`] weighs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnedWindow {
+    pub window: WindowId,
+    /// Visible and not cloaked.
+    pub shown: bool,
+    /// A tool window (`WS_EX_TOOLWINDOW`): a palette, never the app's main window.
+    pub tool: bool,
+    /// Width times height of its outer rectangle, in whatever units it was read in (only
+    /// compared with the other windows of the same entry, which share them); 0 for none.
+    pub area: u64,
+}
+
+/// What to list for a window that passes [`is_switcher_window`] but has no area and is not
+/// minimized: the window that shows the app ([`AppWindow::content`]), or `None` to leave the
+/// entry out.
+///
+/// Some apps put their taskbar and Alt+Tab entry on a visible, titled, unowned window of zero
+/// size and show themselves in windows that window owns: Delphi VCL apps built with
+/// `MainFormOnTaskbar` off (the `TApplication` window), and some Lazarus/LCL apps. Their main
+/// window is owned, so it is not listed itself, and the entry is the app's only one. Such an
+/// entry is kept, and its content is the largest of the windows it owns that is shown, not a tool
+/// window and has an area (the front-most of equals); a dialog it also owns is smaller than the
+/// main window. With no such window, the entry is kept only when it asks for a taskbar button
+/// (`WS_EX_APPWINDOW`), with itself as its content; otherwise it is a placeholder nobody sees
+/// (a system host keeps one, and Alt+Tab does not show it) and is left out.
+///
+/// `owned` is front to back.
+pub fn entry_content(
+    entry: WindowId,
+    ex_style: u32,
+    owned: impl IntoIterator<Item = OwnedWindow>,
+) -> Option<WindowId> {
+    let mut best: Option<OwnedWindow> = None;
+    for candidate in owned {
+        if !candidate.shown || candidate.tool || candidate.area == 0 {
+            continue;
+        }
+        if best.is_none_or(|b| candidate.area > b.area) {
+            best = Some(candidate);
+        }
+    }
+    match best {
+        Some(content) => Some(content.window),
+        None => (ex_style & WS_EX_APPWINDOW != 0).then_some(entry),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Where a window is
 
@@ -258,6 +315,68 @@ impl WindowBounds {
 /// it.
 pub const WS_THICKFRAME: u32 = 0x0004_0000;
 
+/// How a window's app handles display scaling: the awareness the window was created with
+/// (`GetWindowDpiAwarenessContext`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DpiAwareness {
+    /// Drawn for 96 DPI and stretched by Windows on a scaled monitor. Windows shows the app
+    /// coordinates scaled to 96 DPI (DPI virtualization).
+    Unaware,
+    /// Drawn for the system DPI (the scaling when the user signed in) and stretched by Windows
+    /// on a monitor with another scaling; virtualized like an unaware one.
+    SystemAware,
+    /// Drawn for its monitor's DPI; its coordinates are physical pixels.
+    PerMonitorAware,
+}
+
+/// The coordinates [`set_window_rect`] makes its request in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RectSpace {
+    /// Physical desktop pixels, from a per-monitor-aware thread context.
+    Physical,
+    /// The window's own logical coordinates, from a thread context of the window's own
+    /// awareness, the rectangle converted with the window's transform first.
+    Logical(DpiAwareness),
+}
+
+/// Which coordinates to move and size a window in ([`set_window_rect`]); `None` when none is
+/// safe and the window is not moved.
+///
+/// The request is posted (`SWP_ASYNCWINDOWPOS`) and carried out on the window's own thread.
+/// Windows does not document whether a posted request's coordinates are taken in the caller's
+/// DPI context or in that thread's, and for a window that is not per-monitor aware the two
+/// differ on a scaled monitor. So for such a window the request is made in a context of the
+/// window's own awareness, with the rectangle converted to the window's logical coordinates: the
+/// caller's context and the window's then agree, and either reading gives the same place.
+///
+/// - a per-monitor-aware window, or one whose awareness is unknown: [`RectSpace::Physical`];
+/// - an unaware window: logical, in an unaware context (every unaware context scales by 96);
+/// - a system-aware window: logical, in a system-aware context, when the window is drawn for
+///   the caller's own system DPI (`window_dpi == own_system_dpi`), which is what a system-aware
+///   context of the caller scales by. A process started before the user changed the scaling
+///   keeps the old system DPI, and then the two differ: physical when the window is not scaled
+///   on its monitor (`window_dpi == monitor_dpi`), else `None`.
+pub fn rect_space(
+    awareness: Option<DpiAwareness>,
+    window_dpi: Option<u32>,
+    monitor_dpi: Option<u32>,
+    own_system_dpi: Option<u32>,
+) -> Option<RectSpace> {
+    match awareness {
+        None | Some(DpiAwareness::PerMonitorAware) => Some(RectSpace::Physical),
+        Some(DpiAwareness::Unaware) => Some(RectSpace::Logical(DpiAwareness::Unaware)),
+        Some(DpiAwareness::SystemAware) => {
+            if window_dpi.is_some() && window_dpi == own_system_dpi {
+                Some(RectSpace::Logical(DpiAwareness::SystemAware))
+            } else if window_dpi.is_some() && window_dpi == monitor_dpi {
+                Some(RectSpace::Physical)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// Where a window is and the room it has, for a host that moves or sizes it (for example to fit
 /// it to a client's screen). Every rectangle is in physical desktop pixels, the pixels a
 /// [`TargetRect`] uses, whatever the calling process's DPI awareness.
@@ -278,6 +397,13 @@ pub struct WindowLayout {
     /// That monitor's effective DPI (`GetDpiForMonitor`): 96 at 100 % scaling, 144 at 150 %.
     /// `None` when Windows will not say.
     pub monitor_dpi: Option<u32>,
+    /// How the window's app handles scaling. `None` when Windows will not say.
+    pub dpi_awareness: Option<DpiAwareness>,
+    /// The DPI the window is drawn for (`GetDpiForWindow`): 96 for an unaware window, the
+    /// system DPI of its process for a system-aware one, `monitor_dpi` for a per-monitor-aware
+    /// one. Windows stretches the window by `monitor_dpi / window_dpi`. `None` when Windows
+    /// will not say.
+    pub window_dpi: Option<u32>,
     /// The window is maximized (`IsZoomed`). Its `outer` then reaches past the work area by the
     /// invisible borders, and Windows puts it back there on its own, so [`set_window_rect`]
     /// refuses it: [`restore_window`] first.
@@ -294,8 +420,13 @@ pub struct WindowLayout {
     pub own_process: bool,
     /// The window's process runs at a higher integrity level than the caller: an elevated app,
     /// for a caller that is not. Windows refuses to move, size or restore such a window for the
-    /// caller, so [`restore_window`] and [`set_window_rect`] return false without trying. False
-    /// when the level cannot be read; the request is then made and Windows decides.
+    /// caller, so [`restore_window`] and [`set_window_rect`] return false without trying.
+    ///
+    /// Windows usually will not let a caller below high integrity read an elevated process's
+    /// level at all (its token is refused), so a refusal is taken as a higher level for such a
+    /// caller (see [`outranks_caller`]). That also catches the rare window of another user's
+    /// process in the session, which Windows might have let the caller move. False when the
+    /// level cannot be read for another reason; the request is then made and Windows decides.
     pub higher_integrity: bool,
 }
 
@@ -395,12 +526,36 @@ impl WindowLayout {
     }
 }
 
+/// `SECURITY_MANDATORY_HIGH_RID`: the integrity level of an elevated process.
+pub const HIGH_INTEGRITY: u32 = 0x3000;
+
+/// What reading the integrity level of a window's process gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegrityRead {
+    /// The level: the last sub-authority of the token's mandatory label (0x2000 for a standard
+    /// user's process, [`HIGH_INTEGRITY`] for an elevated one).
+    Level(u32),
+    /// Windows refused the process or its token (`ERROR_ACCESS_DENIED`).
+    Denied,
+    /// It could not be read for another reason (the process has exited).
+    Failed,
+}
+
 /// Whether Windows' integrity rule keeps the caller from changing a window
-/// ([`WindowLayout::higher_integrity`]): the integrity level of the window's process (the last
-/// sub-authority of its token's mandatory label, 0x2000 for a standard user's process and 0x3000
-/// for an elevated one) is above the caller's. Unknown on either side is not a refusal.
-pub fn outranks_caller(window_level: Option<u32>, own_level: Option<u32>) -> bool {
-    matches!((window_level, own_level), (Some(window), Some(own)) if window > own)
+/// ([`WindowLayout::higher_integrity`]), from what reading the window's process gave and the
+/// caller's own level:
+///
+/// - a level read: when it is above the caller's;
+/// - a refusal: when the caller is below [`HIGH_INTEGRITY`] (not elevated), because Windows
+///   refuses such a caller an elevated process's token. An elevated caller is refused only by
+///   processes it may change anyway, or by protected ones, so a refusal says nothing then;
+/// - anything else, or the caller's own level unknown: false, and Windows decides.
+pub fn outranks_caller(window: IntegrityRead, own_level: Option<u32>) -> bool {
+    match (window, own_level) {
+        (IntegrityRead::Level(window), Some(own)) => window > own,
+        (IntegrityRead::Denied, Some(own)) => own < HIGH_INTEGRITY,
+        _ => false,
+    }
 }
 
 /// How long [`restore_window`] waits for a window to leave its maximized or minimized state.
@@ -662,9 +817,14 @@ pub fn foreground_app() -> Option<ForegroundApp> {
 /// What that leaves out: the shell's own desktop window ("Program Manager"), windows on other
 /// virtual desktops and suspended packaged apps (both are
 /// cloaked), tool windows, owned dialogs (their owner is listed), windows with no title, a
-/// window that is not minimized but has no area (a system host's placeholder, which Alt+Tab
-/// does not show either), and every window of another session or desktop. The caller's own windows are listed like any
-/// other; filter by [`AppWindow::pid`] to leave them out.
+/// window that is not minimized, has no area and shows nothing through a window it owns (a
+/// system host's placeholder, which Alt+Tab does not show either; see [`entry_content`] for the
+/// apps whose entry is such a window and is kept), and every window of another session or
+/// desktop. The caller's own windows are listed like any other; filter by [`AppWindow::pid`] to
+/// leave them out.
+///
+/// Stream, place and read the bounds of [`AppWindow::content`]; activate
+/// [`AppWindow::window`]. The two differ only for an entry with no area.
 ///
 /// A packaged (UWP) app's window belongs to a shared frame host process. For those the app's own
 /// process is looked up from the window inside the frame, so `pid` and `exe_path` name the app.
@@ -675,8 +835,10 @@ pub fn foreground_app() -> Option<ForegroundApp> {
 #[cfg(windows)]
 pub fn running_apps() -> Vec<AppWindow> {
     let shell = sys::desktop::shell_window();
-    sys::desktop::top_level_windows()
-        .into_iter()
+    let windows = sys::desktop::top_level_windows();
+    windows
+        .iter()
+        .copied()
         .filter_map(|window| {
             let title = sys::desktop::window_title(window);
             let facts = WindowFacts {
@@ -692,9 +854,13 @@ pub fn running_apps() -> Vec<AppWindow> {
                 return None;
             }
             let minimized = sys::desktop::is_minimized(window);
-            if !minimized && window_bounds(window).is_some_and(|b| !b.frame.is_valid()) {
-                return None;
-            }
+            // The last test, and a plain one: no DPI context is changed, because a size that is
+            // zero is zero in every DPI's units.
+            let content = if !minimized && has_no_area(window) {
+                entry_content(window, facts.ex_style, owned_by(window, &windows))?
+            } else {
+                window
+            };
             let (pid, exe_path) = window_process(window)?;
             Some(AppWindow {
                 window,
@@ -702,7 +868,31 @@ pub fn running_apps() -> Vec<AppWindow> {
                 exe_path,
                 title,
                 minimized,
+                content,
             })
+        })
+        .collect()
+}
+
+/// The window's outer rectangle is empty.
+#[cfg(windows)]
+fn has_no_area(window: WindowId) -> bool {
+    sys::desktop::outer_size_unscaled(window).is_some_and(|(w, h)| w <= 0 || h <= 0)
+}
+
+/// The top-level windows `owner` owns, front to back, as [`entry_content`] weighs them.
+#[cfg(windows)]
+fn owned_by(owner: WindowId, windows: &[WindowId]) -> Vec<OwnedWindow> {
+    windows
+        .iter()
+        .filter(|w| sys::desktop::owner(**w) == Some(owner))
+        .map(|&window| OwnedWindow {
+            window,
+            shown: sys::desktop::is_visible(window) && !sys::desktop::is_cloaked(window),
+            tool: sys::desktop::ex_style(window) & WS_EX_TOOLWINDOW != 0,
+            area: sys::desktop::outer_size_unscaled(window).map_or(0, |(w, h)| {
+                u64::try_from(w.max(0).saturating_mul(h.max(0))).unwrap_or(0)
+            }),
         })
         .collect()
 }
@@ -789,6 +979,8 @@ pub fn window_bounds(window: WindowId) -> Option<WindowBounds> {
 /// that has stopped responding cannot stall it. Reading the integrity level of the window's
 /// process opens it and its token for a query.
 ///
+/// For an app whose switcher entry has no area, read the layout of [`AppWindow::content`].
+///
 /// `None` for a window that has closed, and when Windows has no monitor for it.
 #[cfg(windows)]
 pub fn window_layout(window: WindowId) -> Option<WindowLayout> {
@@ -805,6 +997,8 @@ pub fn window_layout(window: WindowId) -> Option<WindowLayout> {
         frame: sys::desktop::frame_bounds(window).map_or(outer, rect),
         work_area: rect(monitor.work),
         monitor_dpi: monitor.dpi,
+        dpi_awareness: sys::desktop::window_awareness(window),
+        window_dpi: sys::desktop::window_dpi(window),
         maximized: sys::desktop::is_maximized(window),
         minimized: sys::desktop::is_minimized(window),
         resizable: sys::desktop::style(window) & WS_THICKFRAME != 0,
@@ -829,10 +1023,14 @@ pub fn window_layout(window: WindowId) -> Option<WindowLayout> {
 /// or two. `SW_RESTORE` also activates the window, if Windows lets the window's app take the
 /// foreground; a restored minimized window comes to the front.
 ///
+/// **It sleeps on the calling thread** while it waits, up to [`RESTORE_WAIT`]: call it from a
+/// worker thread, never from a UI or stream thread.
+///
 /// **A window that has stopped responding** is refused (false, nothing posted) when Windows
 /// already reports it as hung (`IsHungAppWindow`: no message taken for about five seconds), and
 /// otherwise costs the caller [`RESTORE_WAIT`] at most: the request stays posted and the window
-/// restores when its app wakes, but this returns false. The caller never blocks on the window.
+/// restores when its app wakes, but this returns false. The caller never waits longer than that
+/// on the window.
 ///
 /// False also, with nothing done, for a window that has closed, one of the caller's own process
 /// and one Windows will not let the caller change ([`WindowLayout::higher_integrity`]).
@@ -883,8 +1081,15 @@ pub fn restore_window(window: WindowId) -> bool {
 /// **What it does.** `SetWindowPos` with `SWP_NOZORDER | SWP_NOACTIVATE |
 /// SWP_ASYNCWINDOWPOS`: the window keeps its place in the Z order and is not activated, and the
 /// request is posted to the window's thread, so an app that has stopped responding cannot block
-/// the caller (it moves when it wakes). The coordinates are taken under a per-monitor-aware
-/// thread context, as [`window_layout`] reads them.
+/// the caller (it moves when it wakes). A move that keeps the size adds `SWP_NOSIZE`.
+///
+/// **Scaling.** `rect` is in physical pixels, as [`window_layout`] reads them. For a
+/// per-monitor-aware window the request is made in those, under a per-monitor-aware thread
+/// context. For a window that is not (DPI-unaware or system-aware, which Windows stretches on a
+/// scaled monitor) it is made in the window's own logical coordinates, under a thread context of
+/// the window's awareness, so the place does not depend on which thread Windows reads the
+/// posted request on; see [`rect_space`] for why and for the one case refused. The app's own
+/// rounding to its logical units can leave the size a pixel or two off at 125 % to 200 %.
 ///
 /// **The outer rectangle, not the visible frame.** `rect` includes the invisible resize borders
 /// around the window. A caller that wants the visible frame at a given place adds back the
@@ -898,8 +1103,13 @@ pub fn restore_window(window: WindowId) -> bool {
 /// False, with nothing done, for an empty `rect`, a window that has closed, one of the
 /// caller's own process, one Windows will not let the caller change
 /// ([`WindowLayout::higher_integrity`]), one that is maximized or minimized
-/// ([`restore_window`] first), and one that is not [`resizable`](WindowLayout::resizable) when
-/// `rect` would change its size (moving it is allowed).
+/// ([`restore_window`] first), one that is not [`resizable`](WindowLayout::resizable) when
+/// `rect` would change its size (moving it is allowed), and a system-aware window
+/// [`rect_space`] finds no safe coordinates for.
+///
+/// The window is read again just before the request, and a window that closed in between is
+/// refused; one that closed in the moment after, and whose handle Windows gave to a new
+/// window, would be moved instead. Windows reuses handles slowly, so this is left as it is.
 #[cfg(windows)]
 pub fn set_window_rect(window: WindowId, rect: TargetRect) -> bool {
     if !rect.is_valid() {
@@ -915,7 +1125,24 @@ pub fn set_window_rect(window: WindowId, rect: TargetRect) -> bool {
     if resized && !layout.resizable {
         return false;
     }
-    sys::desktop::set_window_rect_async(window, [rect.x, rect.y, rect.width, rect.height])
+    let own_system_dpi = match layout.dpi_awareness {
+        Some(DpiAwareness::SystemAware) => sys::desktop::system_dpi(),
+        _ => None,
+    };
+    let Some(space) = rect_space(
+        layout.dpi_awareness,
+        layout.window_dpi,
+        layout.monitor_dpi,
+        own_system_dpi,
+    ) else {
+        return false;
+    };
+    sys::desktop::set_window_rect_async(
+        window,
+        [rect.x, rect.y, rect.width, rect.height],
+        space,
+        !resized,
+    )
 }
 
 /// Whether the interactive desktop can take input now. A poll, by documented calls only:
@@ -1321,6 +1548,7 @@ mod tests {
             exe_path: Some(path.to_owned()),
             title: "Untitled".into(),
             minimized: false,
+            content: WindowId(0x1f0a2),
         };
         assert_eq!(app.exe_name().as_deref(), Some("paint.exe"));
         assert_eq!(format!("{:?}", app.window), "WindowId(0x1f0a2)");
@@ -1383,6 +1611,8 @@ mod tests {
             frame,
             work_area: TargetRect::new(0, 0, 1920, 1032),
             monitor_dpi: Some(96),
+            dpi_awareness: Some(DpiAwareness::PerMonitorAware),
+            window_dpi: Some(96),
             maximized: false,
             minimized: false,
             resizable: true,
@@ -1545,15 +1775,121 @@ mod tests {
             }
             .placeable()
         );
-        // Medium (0x2000) under high (0x3000): an elevated app, for a caller that is not.
-        assert!(outranks_caller(Some(0x3000), Some(0x2000)));
-        assert!(!outranks_caller(Some(0x2000), Some(0x2000)));
-        assert!(!outranks_caller(Some(0x2000), Some(0x3000)));
-        assert!(!outranks_caller(Some(0x1000), Some(0x2000)));
-        // Unknown on either side: the request is made and Windows decides.
-        assert!(!outranks_caller(None, Some(0x2000)));
-        assert!(!outranks_caller(Some(0x4000), None));
         assert_eq!(WS_THICKFRAME, 0x0004_0000);
+    }
+
+    #[test]
+    fn integrity_decides_what_may_be_placed() {
+        use IntegrityRead::{Denied, Failed, Level};
+        // Medium (0x2000) under high (0x3000): an elevated app, for a caller that is not.
+        assert!(outranks_caller(Level(0x3000), Some(0x2000)));
+        assert!(!outranks_caller(Level(0x2000), Some(0x2000)));
+        assert!(!outranks_caller(Level(0x2000), Some(0x3000)));
+        assert!(!outranks_caller(Level(0x1000), Some(0x2000)));
+        // An elevated app's token refused to a caller that is not elevated: higher.
+        assert!(outranks_caller(Denied, Some(0x2000)));
+        assert!(outranks_caller(Denied, Some(0x1000)));
+        // An elevated caller is refused only what it may change anyway.
+        assert!(!outranks_caller(Denied, Some(HIGH_INTEGRITY)));
+        assert!(!outranks_caller(Denied, Some(0x4000)));
+        // Unknown: the request is made and Windows decides.
+        assert!(!outranks_caller(Failed, Some(0x2000)));
+        assert!(!outranks_caller(Level(0x4000), None));
+        assert!(!outranks_caller(Denied, None));
+    }
+
+    #[test]
+    fn rect_space_matches_the_window_awareness() {
+        use DpiAwareness::{PerMonitorAware, SystemAware, Unaware};
+        let physical = Some(RectSpace::Physical);
+        // Per-monitor aware, or unknown: physical, at any scaling.
+        assert_eq!(
+            rect_space(Some(PerMonitorAware), Some(144), Some(144), Some(96)),
+            physical
+        );
+        assert_eq!(rect_space(None, None, Some(144), None), physical);
+        // Unaware: its own logical coordinates, scaled or not.
+        for monitor in [Some(96), Some(120), Some(192), None] {
+            assert_eq!(
+                rect_space(Some(Unaware), Some(96), monitor, Some(96)),
+                Some(RectSpace::Logical(Unaware))
+            );
+        }
+        // System aware, drawn for the caller's system DPI: logical.
+        assert_eq!(
+            rect_space(Some(SystemAware), Some(144), Some(96), Some(144)),
+            Some(RectSpace::Logical(SystemAware))
+        );
+        // Drawn for another system DPI: physical only where it is not stretched.
+        assert_eq!(
+            rect_space(Some(SystemAware), Some(120), Some(120), Some(144)),
+            physical
+        );
+        assert_eq!(
+            rect_space(Some(SystemAware), Some(120), Some(144), Some(96)),
+            None
+        );
+        assert_eq!(
+            rect_space(Some(SystemAware), None, Some(96), Some(96)),
+            None
+        );
+        assert_eq!(
+            rect_space(Some(SystemAware), Some(96), Some(96), None),
+            physical
+        );
+    }
+
+    fn owned(window: isize, area: u64) -> OwnedWindow {
+        OwnedWindow {
+            window: WindowId(window),
+            shown: true,
+            tool: false,
+            area,
+        }
+    }
+
+    #[test]
+    fn an_entry_with_no_area_shows_the_window_it_owns() {
+        let entry = WindowId(0x10);
+        // A legacy app's taskbar window: its main window, not the dialog in front of it.
+        let main = owned(0x20, 800 * 600);
+        let dialog = owned(0x30, 300 * 200);
+        assert_eq!(entry_content(entry, 0, [dialog, main]), Some(main.window));
+        // Hidden, cloaked, tool and empty windows do not count.
+        let palette = OwnedWindow {
+            tool: true,
+            ..owned(0x40, 1920 * 1080)
+        };
+        let hidden = OwnedWindow {
+            shown: false,
+            ..owned(0x50, 1920 * 1080)
+        };
+        assert_eq!(
+            entry_content(entry, 0, [palette, hidden, owned(0x60, 0), dialog]),
+            Some(dialog.window)
+        );
+        // Equals: the front-most.
+        assert_eq!(
+            entry_content(entry, 0, [owned(0x70, 100), owned(0x80, 100)]),
+            Some(WindowId(0x70))
+        );
+    }
+
+    #[test]
+    fn an_entry_with_no_area_and_nothing_shown_is_a_placeholder() {
+        let entry = WindowId(0x10);
+        assert_eq!(entry_content(entry, 0, []), None);
+        let hidden = OwnedWindow {
+            shown: false,
+            ..owned(0x20, 640 * 480)
+        };
+        assert_eq!(entry_content(entry, 0, [hidden]), None);
+        // Unless it asks for a taskbar button: then it is its own content.
+        assert_eq!(entry_content(entry, WS_EX_APPWINDOW, [hidden]), Some(entry));
+        assert_eq!(
+            entry_content(entry, WS_EX_APPWINDOW, [owned(0x30, 10)]),
+            Some(WindowId(0x30))
+        );
     }
 
     #[test]
@@ -1628,7 +1964,7 @@ mod tests {
         #[test]
         fn window_bounds_of_listed_windows() {
             for app in running_apps() {
-                let bounds = window_bounds(app.window);
+                let bounds = window_bounds(app.content);
                 println!("  {:?} {bounds:?}", app.title);
                 if let Some(bounds) = bounds.filter(|b| !b.minimized) {
                     assert!(bounds.frame.is_valid(), "{:?}", app.title);
@@ -1642,7 +1978,7 @@ mod tests {
         #[test]
         fn window_layout_of_listed_windows() {
             for app in running_apps() {
-                let layout = window_layout(app.window);
+                let layout = window_layout(app.content);
                 println!("  {:?} {layout:?}", app.title);
                 let Some(layout) = layout else { continue };
                 assert!(layout.work_area.is_valid(), "{:?}", app.title);

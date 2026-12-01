@@ -115,25 +115,30 @@ mod show {
                 app.title,
                 app.window
             ));
+            if app.content != app.window {
+                out.line(&format!("     shown in {:?}", app.content));
+            }
             // Where it is, and the number a capture backend would name it by.
-            match desktop::window_bounds(app.window) {
+            match desktop::window_bounds(app.content) {
                 Some(bounds) => out.line(&format!(
                     "     native id {:#x}, frame {:?}, client {:?}",
-                    app.window.native_id(),
+                    app.content.native_id(),
                     bounds.frame,
                     bounds.client
                 )),
                 None => out.line(&format!(
                     "     native id {:#x}, no bounds",
-                    app.window.native_id()
+                    app.content.native_id()
                 )),
             }
-            if let Some(layout) = desktop::window_layout(app.window) {
+            if let Some(layout) = desktop::window_layout(app.content) {
                 out.line(&format!(
-                    "     outer {:?}, work area {:?}, dpi {:?}{}{}{}{}",
+                    "     outer {:?}, work area {:?}, dpi {:?}, {:?} at {:?}{}{}{}{}",
                     layout.outer,
                     layout.work_area,
                     layout.monitor_dpi,
+                    layout.dpi_awareness,
+                    layout.window_dpi,
                     if layout.maximized { ", maximized" } else { "" },
                     if layout.resizable { "" } else { ", fixed size" },
                     if layout.own_process { ", own" } else { "" },

@@ -5,6 +5,8 @@
 //! cargo run -p streamcore-input-windows --example placement
 //! cargo run -p streamcore-input-windows --example placement -- --hung --out placement.txt
 //! cargo run -p streamcore-input-windows --example placement -- --elevated
+//! cargo run -p streamcore-input-windows --example placement -- --serve-window "<title>" --seconds 120
+//! cargo run -p streamcore-input-windows --example placement -- --elevated-target "<title>" --out elevated.txt
 //! ```
 //!
 //! It starts a second copy of itself, which opens test windows of its own: a resizable window,
@@ -18,6 +20,23 @@
 //! `set_window_rect` posts its request without waiting.
 //! `--elevated` starts the second copy elevated instead (Windows asks for consent) and checks
 //! that every call refuses its windows; run it from a console that is not elevated.
+//!
+//! Without anyone to answer a consent prompt (a computer reached over SSH), the same check runs
+//! in two parts started some other way, in the same interactive session: `--serve-window
+//! <title> [--seconds N]` only opens a resizable window titled `<title>` and keeps it responsive
+//! for N seconds (120 by default); start it elevated (for example from a scheduled task that runs
+//! with the highest privileges). `--elevated-target <title>` then, from a process that is not
+//! elevated (it fails at once if it is), finds that window (waiting up to 20 seconds) and checks
+//! that `window_layout` reports it as `higher_integrity` and that `restore_window` and
+//! `set_window_rect` refuse it at once. Its last line is `ELEVATED n passed, m failed`.
+//!
+//! The run also checks two things of `running_apps` with windows of its own: an entry with no
+//! area that owns a shown window (as some legacy apps' taskbar windows do) is listed with that
+//! window as its content, one with `WS_EX_APPWINDOW` and nothing shown is listed as its own
+//! content, and one with neither is not listed. And it opens a DPI-unaware, a system-aware and a
+//! per-monitor-aware window in the second copy and fits each, which exercises the coordinate
+//! conversion `set_window_rect` does for the first two; at 100 % scaling that conversion changes
+//! nothing, so only a scaled monitor checks that the coordinates are right.
 //!
 //! Every check prints `PASS name`, `FAIL name: detail` or `SKIP name: reason` (an `INFO` line is
 //! not a check); the last line is `PLACEMENT n passed, m failed`, and the exit code is 0 only when
@@ -50,23 +69,36 @@ mod placement {
     use std::time::{Duration, Instant};
 
     use streamcore_input_windows::TargetRect;
+    use streamcore_input_windows::desktop::DpiAwareness;
     use streamcore_input_windows::desktop::{
         self, RESTORE_WAIT, WindowId, WindowLayout, restore_window, set_window_rect, window_layout,
     };
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, DPI_AWARENESS_CONTEXT_UNAWARE,
+        SetThreadDpiAwarenessContext,
+    };
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, IsHungAppWindow, MSG, PM_REMOVE,
         PeekMessageW, RegisterClassW, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_MINIMIZE, SW_SHOWMAXIMIZED,
-        SW_SHOWNORMAL, ShowWindow, ShowWindowAsync, TranslateMessage, WINDOW_STYLE, WNDCLASSW,
-        WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
+        SW_SHOWNORMAL, ShowWindow, ShowWindowAsync, TranslateMessage, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED,
+        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
     };
     use windows::core::{HSTRING, PCWSTR, w};
 
     const CLASS: PCWSTR = w!("StreamCorePlacementTest");
 
     struct Out {
+        /// The word the summary line starts with.
+        label: &'static str,
         file: RefCell<Option<File>>,
         passed: Cell<u32>,
         failed: Cell<u32>,
@@ -95,6 +127,13 @@ mod placement {
                     self.line(&format!("FAIL {name}: {detail}"));
                 }
             }
+        }
+
+        /// Prints the summary line and gives the exit code.
+        fn finish(&self) -> i32 {
+            let (passed, failed) = (self.passed.get(), self.failed.get());
+            self.line(&format!("{} {passed} passed, {failed} failed", self.label));
+            i32::from(failed > 0)
         }
     }
 
@@ -130,21 +169,35 @@ mod placement {
 
     /// Creates a window on the calling thread and shows it as `show` says.
     fn open_window(title: &str, style: WINDOW_STYLE, show: SHOW_WINDOW_CMD) -> Option<HWND> {
+        open_window_ex(title, Default::default(), style, show, None, (640, 420))
+    }
+
+    /// Creates a window on the calling thread, owned by `owner` when given, of `size`, and shows
+    /// it as `show` says.
+    fn open_window_ex(
+        title: &str,
+        ex_style: WINDOW_EX_STYLE,
+        style: WINDOW_STYLE,
+        show: SHOW_WINDOW_CMD,
+        owner: Option<HWND>,
+        (width, height): (i32, i32),
+    ) -> Option<HWND> {
         // SAFETY: a null name asks for the module of this process; the handle needs no release.
         let module = unsafe { GetModuleHandleW(None) }.ok()?;
         let title = HSTRING::from(title);
-        // SAFETY: the class is registered by `register_class`; `title` outlives the call.
+        // SAFETY: the class is registered by `register_class`; `title` outlives the call; `owner`
+        // is a live window of this thread when given.
         let window = unsafe {
             CreateWindowExW(
-                Default::default(),
+                ex_style,
                 CLASS,
                 &title,
                 style,
                 200,
                 150,
-                640,
-                420,
-                None,
+                width,
+                height,
+                owner,
                 None,
                 Some(module.into()),
                 None,
@@ -174,6 +227,22 @@ mod placement {
 
     fn hwnd(window: WindowId) -> HWND {
         HWND(window.native_id() as i64 as isize as *mut c_void)
+    }
+
+    fn window_id(window: HWND) -> Option<WindowId> {
+        WindowId::from_native_id(window.0 as isize as i64 as u64)
+    }
+
+    /// Opens a resizable window created under the thread DPI context `context`, so it has that
+    /// awareness whatever the process's own, and puts the thread's context back.
+    fn open_aware_window(title: &str, context: DPI_AWARENESS_CONTEXT) {
+        // SAFETY: changes only this thread's context; the one it had is restored below.
+        let before = unsafe { SetThreadDpiAwarenessContext(context) };
+        let _ = open_window(title, WS_OVERLAPPEDWINDOW, SW_SHOWNORMAL);
+        if !before.is_invalid() {
+            // SAFETY: restores the context this thread had.
+            unsafe { SetThreadDpiAwarenessContext(before) };
+        }
     }
 
     /// The second copy: opens the test windows and keeps them responsive for `seconds`.
@@ -208,7 +277,130 @@ mod placement {
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             SW_SHOWNORMAL,
         );
+        for (name, context) in AWARE_WINDOWS {
+            open_aware_window(&format!("placement {tag} {name}"), context);
+        }
         pump_for(Duration::from_secs(seconds));
+    }
+
+    /// The windows `child` opens with an awareness of their own, and that awareness.
+    const AWARE_WINDOWS: [(&str, DPI_AWARENESS_CONTEXT); 3] = [
+        ("unaware", DPI_AWARENESS_CONTEXT_UNAWARE),
+        ("system aware", DPI_AWARENESS_CONTEXT_SYSTEM_AWARE),
+        ("per monitor", DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2),
+    ];
+    const AWARENESS: [DpiAwareness; 3] = [
+        DpiAwareness::Unaware,
+        DpiAwareness::SystemAware,
+        DpiAwareness::PerMonitorAware,
+    ];
+
+    /// The windows of the checks on entries with no area, opened on the calling thread: an
+    /// entry with no area owning a main window and a smaller dialog, one with `WS_EX_APPWINDOW`
+    /// owning nothing, and one with neither. Gives the entry's and the main window's ids.
+    fn open_empty_entries(tag: &str) -> Option<(WindowId, WindowId)> {
+        let entry = open_window_ex(
+            &format!("placement {tag} entry"),
+            Default::default(),
+            WS_POPUP,
+            SW_SHOWNORMAL,
+            None,
+            (0, 0),
+        )?;
+        let main = open_window_ex(
+            &format!("placement {tag} entry main"),
+            Default::default(),
+            WS_OVERLAPPEDWINDOW,
+            SW_SHOWNORMAL,
+            Some(entry),
+            (640, 420),
+        )?;
+        let _ = open_window_ex(
+            &format!("placement {tag} entry dialog"),
+            Default::default(),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            SW_SHOWNORMAL,
+            Some(entry),
+            (300, 200),
+        )?;
+        let _ = open_window_ex(
+            &format!("placement {tag} empty app"),
+            WS_EX_APPWINDOW,
+            WS_POPUP,
+            SW_SHOWNORMAL,
+            None,
+            (0, 0),
+        )?;
+        let _ = open_window_ex(
+            &format!("placement {tag} empty"),
+            Default::default(),
+            WS_POPUP,
+            SW_SHOWNORMAL,
+            None,
+            (0, 0),
+        )?;
+        Some((window_id(entry)?, window_id(main)?))
+    }
+
+    fn check_empty_entries(out: &Out, tag: &str, entry: WindowId, main: WindowId) {
+        let title = |name: &str| format!("placement {tag} {name}");
+        // Waits for the listed ones; the others are then checked against the same list.
+        let _ = find(&title("entry"));
+        let _ = find(&title("empty app"));
+        let apps = desktop::running_apps();
+        let listed = |name: &str| apps.iter().find(|app| app.title == title(name));
+        out.check(
+            "an entry with no area is listed with the window it shows",
+            match listed("entry") {
+                Some(app) => ensure(app.window == entry && app.content == main, || {
+                    format!("{app:?}, expected content {main:?}")
+                }),
+                None => Err("not listed".into()),
+            },
+        );
+        out.check(
+            "the windows such an entry owns are not listed",
+            ensure(
+                listed("entry main").is_none() && listed("entry dialog").is_none(),
+                || "an owned window is listed".into(),
+            ),
+        );
+        out.check(
+            "an entry with no area and WS_EX_APPWINDOW is listed as itself",
+            match listed("empty app") {
+                Some(app) => ensure(app.content == app.window, || format!("{app:?}")),
+                None => Err("not listed".into()),
+            },
+        );
+        out.check(
+            "a window with no area that shows nothing is not listed",
+            ensure(listed("empty").is_none(), || "listed".into()),
+        );
+    }
+
+    fn check_aware(out: &Out, tag: &str) {
+        for ((name, _), expected) in AWARE_WINDOWS.into_iter().zip(AWARENESS) {
+            out.check(&format!("fit a {name} window"), {
+                find(&format!("placement {tag} {name}"))
+                    .ok_or_else(|| "not listed".to_owned())
+                    .and_then(|window| {
+                        let layout = window_layout(window).ok_or("no layout")?;
+                        out.info(&format!("{name}: {layout:?}"));
+                        ensure(layout.dpi_awareness == Some(expected), || {
+                            format!("awareness {:?}", layout.dpi_awareness)
+                        })?;
+                        fit(window, 4, 3)?;
+                        let moved = TargetRect::new(
+                            layout.work_area.x + 50,
+                            layout.work_area.y + 40,
+                            700,
+                            500,
+                        );
+                        ensure(set_window_rect(window, moved), || "refused".into())?;
+                        layout_when(window, |l| l.outer_is_near(&moved, 2)).map(|_| ())
+                    })
+            });
+        }
     }
 
     // The checks.
@@ -437,6 +629,114 @@ mod placement {
         });
     }
 
+    /// Whether this process runs elevated (`TokenElevation`); `None` when it cannot be read.
+    fn is_elevated() -> Option<bool> {
+        let mut token = HANDLE::default();
+        // SAFETY: the current process's pseudo-handle; `token` is closed below.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.ok()?;
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut written = 0u32;
+        // SAFETY: `elevation` is a live TOKEN_ELEVATION of the size given.
+        let read = unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                Some((&raw mut elevation).cast()),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut written,
+            )
+        };
+        // SAFETY: `token` was opened above and is closed once.
+        let _ = unsafe { CloseHandle(token) };
+        read.ok().map(|()| elevation.TokenIsElevated != 0)
+    }
+
+    /// `--serve-window`: one resizable window, responsive for `seconds`.
+    fn serve_window(title: &str, seconds: u64) -> i32 {
+        register_class();
+        match open_window(title, WS_OVERLAPPEDWINDOW, SW_SHOWNORMAL) {
+            Some(_) => {
+                println!(
+                    "serving {title:?} for {seconds} s, elevated {:?}",
+                    is_elevated()
+                );
+                pump_for(Duration::from_secs(seconds));
+                0
+            }
+            None => {
+                println!("could not open {title:?}");
+                1
+            }
+        }
+    }
+
+    /// `--elevated-target`: checks that another process's elevated window is refused.
+    fn elevated_target(out: &Out, title: &str) {
+        let elevated = is_elevated();
+        out.check(
+            "this process is not elevated",
+            ensure(elevated == Some(false), || {
+                format!("elevated {elevated:?}: run the check from a process that is not")
+            }),
+        );
+        if elevated != Some(false) {
+            return;
+        }
+        let until = Instant::now() + Duration::from_secs(20);
+        let window = loop {
+            if let Some(app) = desktop::running_apps()
+                .into_iter()
+                .find(|app| app.title == title)
+            {
+                break Some(app.window);
+            }
+            if Instant::now() > until {
+                break None;
+            }
+            sleep(Duration::from_millis(100));
+        };
+        let Some(window) = window else {
+            out.check(
+                "the elevated window",
+                Err(format!("{title:?} not found in 20 s")),
+            );
+            return;
+        };
+        let layout = window_layout(window);
+        out.info(&format!("{layout:?}"));
+        out.check(
+            "an elevated window is reported higher_integrity",
+            ensure(
+                layout.is_some_and(|l| l.higher_integrity && !l.placeable()),
+                || format!("{layout:?}"),
+            ),
+        );
+        out.check("restore_window refuses it at once", {
+            let started = Instant::now();
+            let restored = restore_window(window);
+            let took = started.elapsed();
+            ensure(!restored && took < Duration::from_millis(100), || {
+                format!("restore_window {restored} after {took:?}")
+            })
+        });
+        out.check("set_window_rect refuses it at once", {
+            let rect = layout.map_or(TargetRect::new(100, 100, 640, 480), |l| {
+                TargetRect::new(
+                    l.outer.x + 30,
+                    l.outer.y + 30,
+                    l.outer.width,
+                    l.outer.height,
+                )
+            });
+            let started = Instant::now();
+            let moved = set_window_rect(window, rect);
+            let took = started.elapsed();
+            ensure(!moved && took < Duration::from_millis(100), || {
+                format!("set_window_rect {moved} after {took:?}")
+            })
+        });
+    }
+
     fn start_child(tag: &str, seconds: u64, hung: bool, elevated: bool) -> Option<Child> {
         let exe = std::env::current_exe().ok()?;
         let mut args = vec!["--child".to_owned(), tag.to_owned(), seconds.to_string()];
@@ -471,12 +771,25 @@ mod placement {
             child(tag, seconds, hung);
             return 0;
         }
-        let elevated = args.iter().any(|a| a == "--elevated");
-        let out = Out {
+        if let Some(title) = value("--serve-window") {
+            let seconds = value("--seconds")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(120);
+            return serve_window(title, seconds);
+        }
+        let out = |label| Out {
+            label,
             file: RefCell::new(value("--out").and_then(|path| File::create(path).ok())),
             passed: Cell::new(0),
             failed: Cell::new(0),
         };
+        if let Some(title) = value("--elevated-target") {
+            let out = out("ELEVATED");
+            elevated_target(&out, title);
+            return out.finish();
+        }
+        let elevated = args.iter().any(|a| a == "--elevated");
+        let out = out("PLACEMENT");
         out.info(&format!(
             "os_version {}, session {:?}",
             desktop::os_version(),
@@ -485,16 +798,20 @@ mod placement {
         let tag = format!("{}", std::process::id());
         let mut second = start_child(&tag, 60, hung, elevated);
 
-        // A window of this process, on a thread that keeps it responsive.
+        // Windows of this process, on a thread that keeps them responsive.
         let (sender, own) = mpsc::channel();
-        let own_title = format!("placement {tag} own");
+        let own_tag = tag.clone();
         thread::spawn(move || {
             register_class();
-            let _ =
-                sender.send(open_window(&own_title, WS_OVERLAPPEDWINDOW, SW_SHOWNORMAL).is_some());
+            let title = format!("placement {own_tag} own");
+            let _ = open_window(&title, WS_OVERLAPPEDWINDOW, SW_SHOWNORMAL);
+            let _ = sender.send(open_empty_entries(&own_tag));
             pump_for(Duration::from_secs(60));
         });
-        let _ = own.recv();
+        match own.recv().ok().flatten() {
+            Some((entry, main)) => check_empty_entries(&out, &tag, entry, main),
+            None => out.check("windows with no area", Err("could not open them".into())),
+        }
         match find(&format!("placement {tag} own")) {
             Some(window) => check_refused(&out, "own windows are left alone", window, true),
             None => out.check("own window", Err("not listed".into())),
@@ -520,6 +837,7 @@ mod placement {
             (Some(resizable), Some(fixed)) => {
                 check_resizable(&out, resizable);
                 check_fixed(&out, fixed);
+                check_aware(&out, &tag);
             }
             _ => out.check(
                 "test windows",
@@ -542,8 +860,6 @@ mod placement {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let (passed, failed) = (out.passed.get(), out.failed.get());
-        out.line(&format!("PLACEMENT {passed} passed, {failed} failed"));
-        i32::from(failed > 0)
+        out.finish()
     }
 }
