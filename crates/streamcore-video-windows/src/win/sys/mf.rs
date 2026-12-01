@@ -57,7 +57,6 @@ const _: () = {
     let not_available = [
         E_NOTIMPL,
         E_NOINTERFACE,
-        E_INVALIDARG,
         CLASS_E_CLASSNOTAVAILABLE,
         REGDB_E_CLASSNOTREG,
         DXGI_ERROR_UNSUPPORTED,
@@ -90,6 +89,7 @@ const _: () = {
     }
     // A failure that may pass, and the session limit's usual answers, are not "cannot".
     assert!(!software::is_not_available_code(E_FAIL.0 as u32));
+    assert!(!software::is_not_available_code(E_INVALIDARG.0 as u32));
     assert!(!software::is_not_available_code(
         MF_E_HW_MFT_FAILED_START_STREAMING.0 as u32
     ));
@@ -237,10 +237,23 @@ pub struct Created {
 ///   answered that it cannot do this stream: the software encoder, at once;
 /// - a hardware encoder that exists failed to start (a driver error, a session limit while an
 ///   earlier session is still closing): `before_retry` runs, which should wait for sessions
-///   that are closing, and the hardware encoders are tried once more. Only if that fails too
-///   is the software encoder used, marked `Failed`, so the stream has a picture meanwhile;
+///   that are closing for at most the time it is given, and the hardware encoders are tried
+///   once more. Only if that fails too is the software encoder used, marked `Failed`, so the
+///   stream has a picture meanwhile;
 /// - the device was lost: an error, and no encoder.
-pub fn create_h264(gpu: &Gpu, p: &Params, before_retry: &dyn Fn()) -> Created {
+///
+/// `deadline` is when the caller stops waiting for the create (the stream's create bound). The
+/// second round and the wait before it are fitted into the time left before it, keeping
+/// `software::SOFTWARE_CREATE_RESERVE` for the software encoder (`software::hardware_retry_wait`):
+/// when they do not fit, the software stopgap comes at once, so a slow failing driver still gets
+/// a picture in time. The first round is tried in full, as before there was a retry.
+pub fn create_h264(
+    gpu: &Gpu,
+    p: &Params,
+    deadline: Instant,
+    max_retry_wait: Duration,
+    before_retry: &dyn Fn(Duration),
+) -> Created {
     let choice = encoder_choice();
     let mut errors = Vec::new();
     let mut last: Option<Error> = None;
@@ -248,11 +261,23 @@ pub fn create_h264(gpu: &Gpu, p: &Params, before_retry: &dyn Fn()) -> Created {
     if choice.tries_hardware() {
         let mut retried = false;
         loop {
+            let round_start = Instant::now();
             let mut codes = Vec::new();
+            let mut cut_short = false;
             let injected = injected_hardware_failure();
             match hardware_h264(gpu.luid, gpu.vendor_id()) {
                 Ok(candidates) => {
                     for candidate in &candidates {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if retried && !software::time_for_another_candidate(left) {
+                            errors.push(format!(
+                                "{} not tried again: the time left is kept for the software \
+                                 encoder",
+                                candidate.info.name
+                            ));
+                            cut_short = true;
+                            break;
+                        }
                         let created = match injected {
                             Some(code) => Err(Error::new(
                                 HRESULT(code as i32),
@@ -282,15 +307,41 @@ pub fn create_h264(gpu: &Gpu, p: &Params, before_retry: &dyn Fn()) -> Created {
                     last = Some(e);
                 }
             }
-            match software::after_hardware(&codes, retried) {
+            let after = match software::after_hardware(&codes, retried) {
+                // Candidates left untried say nothing about whether hardware can do the stream:
+                // a stopgap, which tries hardware again later.
+                AfterHardware::Software(_) if cut_short => {
+                    AfterHardware::Software(HardwareSkip::Failed)
+                }
+                after => after,
+            };
+            match after {
                 AfterHardware::Software(reason) => {
                     skip = reason;
                     break;
                 }
                 AfterHardware::RetryHardware => {
-                    errors.push("a hardware encoder failed to start: trying once more".into());
-                    before_retry();
-                    retried = true;
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let round = round_start.elapsed();
+                    match software::hardware_retry_wait(left, round, max_retry_wait) {
+                        Some(wait) => {
+                            errors.push(
+                                "a hardware encoder failed to start: trying once more".into(),
+                            );
+                            before_retry(wait);
+                            retried = true;
+                        }
+                        None => {
+                            errors.push(format!(
+                                "a hardware encoder failed to start; no time to try again \
+                                 (that round took {} ms, {} ms left of the create)",
+                                round.as_millis(),
+                                left.as_millis()
+                            ));
+                            skip = HardwareSkip::Failed;
+                            break;
+                        }
+                    }
                 }
                 AfterHardware::DeviceLost => {
                     return Created {

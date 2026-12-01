@@ -8,6 +8,7 @@
 //! host that gets it (`EncoderCaps::hardware == false`) plans a smaller, slower stream.
 
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 /// Which encoders a session may use. A stream uses [`EncoderChoice::Auto`]; the others are the
 /// bench's `--encoder`, to measure one tier on a computer that has both.
@@ -151,15 +152,18 @@ pub enum HardwareFailure {
 }
 
 /// `HRESULT`s that mean "this encoder cannot do it": `E_NOTIMPL`, `E_NOINTERFACE`,
-/// `E_INVALIDARG`, `CLASS_E_CLASSNOTAVAILABLE`, `REGDB_E_CLASSNOTREG`, `ERROR_NOT_SUPPORTED`,
+/// `CLASS_E_CLASSNOTAVAILABLE`, `REGDB_E_CLASSNOTREG`, `ERROR_NOT_SUPPORTED`,
 /// `DXGI_ERROR_UNSUPPORTED`, and Media Foundation's `MF_E_INVALIDMEDIATYPE`,
 /// `MF_E_NO_MORE_TYPES`, `MF_E_UNSUPPORTED_SERVICE`, `MF_E_INVALIDTYPE`, `MF_E_NOT_FOUND`,
 /// `MF_E_NOT_AVAILABLE`, `MF_E_ATTRIBUTENOTFOUND`, `MF_E_UNSUPPORTED_FORMAT`,
 /// `MF_E_TOPO_CODEC_NOT_FOUND`, `MF_E_TRANSFORM_TYPE_NOT_SET` and `MF_E_UNSUPPORTED_D3D_TYPE`.
-const NOT_AVAILABLE: [u32; 18] = [
+///
+/// `E_INVALIDARG` is not one of them: drivers also return it when a start-up fails for a reason
+/// that passes, and it is counted as transient (a retry, then a stopgap that tries hardware
+/// again later) rather than as a reason to stay on the CPU.
+const NOT_AVAILABLE: [u32; 17] = [
     0x8000_4001,
     0x8000_4002,
-    0x8007_0057,
     0x8004_0111,
     0x8004_0154,
     0x8007_0032,
@@ -256,12 +260,12 @@ pub const MAX_HARDWARE_RETRY_SECS: u64 = 240;
 /// runs before it ends itself. Never shorter than the first wait, which is longer than the
 /// stream's window for counting rebuilds (more than three in 10 s fail the stream), so these
 /// retries alone can never fail a stream.
-pub fn hardware_retry_delay(stopgaps: u32) -> std::time::Duration {
+pub fn hardware_retry_delay(stopgaps: u32) -> Duration {
     let secs = FIRST_HARDWARE_RETRY_SECS
         .checked_shl(stopgaps.min(16))
         .unwrap_or(MAX_HARDWARE_RETRY_SECS)
         .min(MAX_HARDWARE_RETRY_SECS);
-    std::time::Duration::from_secs(secs)
+    Duration::from_secs(secs)
 }
 
 /// What follows the hardware encoders all failing.
@@ -296,6 +300,34 @@ pub fn after_hardware(hresults: &[u32], retried: bool) -> AfterHardware {
     } else {
         AfterHardware::RetryHardware
     }
+}
+
+/// What a create keeps of its time for the software encoder, after the hardware encoders: the
+/// stream waits only so long for a create (`StreamTimings::create_bound_ns`), and a session that
+/// arrives later is thrown away, so a second hardware round must not eat into this.
+pub const SOFTWARE_CREATE_RESERVE: Duration = Duration::from_millis(500);
+
+/// Whether a second round of hardware encoders fits in what is left of a create's time (`left`,
+/// after the first round, which took `first_round`), and if so how long to wait for closing
+/// sessions before it (at most `max_wait`). The second round is counted as taking up to twice as
+/// long as the first, and [`SOFTWARE_CREATE_RESERVE`] is kept for the software encoder after it.
+/// `None`: no time for it (a slow first round, or little time left), so the software stopgap
+/// comes at once rather than late.
+pub fn hardware_retry_wait(
+    left: Duration,
+    first_round: Duration,
+    max_wait: Duration,
+) -> Option<Duration> {
+    let spare = left
+        .checked_sub(SOFTWARE_CREATE_RESERVE)?
+        .checked_sub(first_round.saturating_mul(2))?;
+    Some(spare.min(max_wait))
+}
+
+/// Whether the second round of hardware encoders may try one more candidate with `left` of the
+/// create's time: only while more than [`SOFTWARE_CREATE_RESERVE`] is left.
+pub fn time_for_another_candidate(left: Duration) -> bool {
+    left > SOFTWARE_CREATE_RESERVE
 }
 
 /// Bytes of an NV12 picture with no padding: the luma plane, then the interleaved chroma plane.
@@ -354,7 +386,6 @@ mod tests {
         for code in [
             E_NOTIMPL,
             0x8000_4002,
-            0x8007_0057,
             0x8004_0154,
             MF_E_INVALIDMEDIATYPE,
             0xC00D_36B9,
@@ -373,9 +404,11 @@ mod tests {
             assert_eq!(classify_hardware_error(code), DeviceLost, "{code:#x}");
         }
         // An encoder that exists failed: a generic failure, memory, a driver's start-up error,
-        // access denied, and any code nobody listed.
+        // access denied, an invalid argument (drivers use it for passing start-up failures too),
+        // and any code nobody listed.
         for code in [
             E_FAIL,
+            0x8007_0057,
             E_OUTOFMEMORY,
             MF_E_HW_MFT_FAILED_START_STREAMING,
             0x8007_0005,
@@ -429,6 +462,39 @@ mod tests {
         ] {
             assert!(!skip.reason().is_empty());
         }
+    }
+
+    #[test]
+    fn a_second_hardware_round_only_when_it_fits_the_create_bound() {
+        let ms = Duration::from_millis;
+        let wait = ms(750);
+        // The stream's 3 s, a quick first round: the full wait, and time to spare.
+        assert_eq!(hardware_retry_wait(ms(2_900), ms(100), wait), Some(wait));
+        // Less time: the wait shrinks to what is left after the reserve and a second round.
+        assert_eq!(hardware_retry_wait(ms(1_500), ms(300), wait), Some(ms(400)));
+        // A driver that takes about 1 s to fail: no second round, the software encoder at once,
+        // inside the bound (1 s spent, 2 s left, 2.5 s needed for a retry and the reserve).
+        assert_eq!(hardware_retry_wait(ms(2_000), ms(1_000), wait), None);
+        // Nothing left, or less than the reserve.
+        assert_eq!(hardware_retry_wait(ms(0), ms(0), wait), None);
+        assert_eq!(hardware_retry_wait(ms(400), ms(0), wait), None);
+        assert_eq!(
+            hardware_retry_wait(Duration::MAX, Duration::MAX, wait),
+            None
+        );
+        // Whatever the timings, the retry, its wait and the reserve fit in what was left.
+        for left in (0..4_000).step_by(50).map(ms) {
+            for first in (0..2_000).step_by(50).map(ms) {
+                if let Some(w) = hardware_retry_wait(left, first, wait) {
+                    assert!(w <= wait);
+                    assert!(w + first * 2 + SOFTWARE_CREATE_RESERVE <= left);
+                }
+            }
+        }
+        // Candidates of the second round stop while the reserve is still there.
+        assert!(time_for_another_candidate(ms(501)));
+        assert!(!time_for_another_candidate(SOFTWARE_CREATE_RESERVE));
+        assert!(!time_for_another_candidate(ms(0)));
     }
 
     #[test]

@@ -42,7 +42,8 @@
 //! Which encoder `create` gets (`mf::create_h264`): the first hardware encoder that configures.
 //! The software encoder only when hardware is not available (none listed for the adapter, or
 //! every one answered that it cannot do this stream) or when a hardware encoder that exists
-//! failed to start twice, the closing sessions waited for in between; that last kind is a
+//! failed to start twice, the closing sessions waited for in between (or once, when a second
+//! round does not fit in the stream's bound on a create); that last kind is a
 //! stopgap, which ends itself after `software::hardware_retry_delay` so that the rebuild tries
 //! hardware again. A lost device is `DeviceLost`, never the software encoder. Why a session is
 //! on software is `EncoderSetup::hardware_skipped` (also `SessionStats::hardware_skipped`).
@@ -68,8 +69,9 @@ use streamcore_video::bitstream::annexb_to_length_prefixed;
 use streamcore_video::{
     BitstreamForm, Codec, ColorPrimaries, ColorTags, DropReason, EncodeTimings, EncodedFrame,
     EncoderCaps, EncoderEvents, EncoderFactory, EncoderInfo, EncoderSpec, FeatureSupport,
-    InvalidateOutcome, MediaError, PixelFormat, RateUpdate, StreamEncoder, SubmitOpts,
-    SubmitResult, SurfaceId, TransferFunction, VideoSinkHandle, YCbCrMatrix, run_bounded,
+    InvalidateOutcome, MediaError, PixelFormat, RateUpdate, StreamEncoder, StreamTimings,
+    SubmitOpts, SubmitResult, SurfaceId, TransferFunction, VideoSinkHandle, YCbCrMatrix,
+    run_bounded,
 };
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -124,9 +126,18 @@ pub struct SessionStats {
     pub rate: Option<RateChange>,
 }
 
-/// How long a create waits for this factory's closing sessions before it tries the hardware
-/// encoders a second time. Well inside the stream's bound on a create.
+/// The longest a create waits for this factory's closing sessions before it tries the hardware
+/// encoders a second time; less when the create's time is short (`software::hardware_retry_wait`).
 const HARDWARE_RETRY_WAIT: Duration = Duration::from_millis(750);
+
+/// The most errors `SessionStats::errors` keeps.
+const MAX_ERRORS: usize = 50;
+
+/// Adds `more` to `errors`, keeping at most [`MAX_ERRORS`].
+fn push_errors(errors: &mut Vec<String>, more: impl IntoIterator<Item = String>) {
+    let room = MAX_ERRORS.saturating_sub(errors.len());
+    errors.extend(more.into_iter().take(room));
+}
 
 pub struct MfEncoderFactory {
     gpu: Arc<Gpu>,
@@ -144,6 +155,9 @@ pub struct MfEncoderFactory {
     /// Stopgap software sessions (`HardwareSkip::Failed`) created in a row, since the last
     /// hardware session: how long the next one runs before it ends itself.
     stopgaps: AtomicU32,
+    /// How long the stream waits for a `create` (`StreamTimings::create_bound_ns`): the hardware
+    /// retry is fitted into it (`mf::create_h264`).
+    create_bound: Mutex<Duration>,
 }
 
 impl MfEncoderFactory {
@@ -164,7 +178,17 @@ impl MfEncoderFactory {
             closers: Arc::default(),
             rate_control: Mutex::new((mf::RATE_CONTROL_VBR, None)),
             stopgaps: AtomicU32::new(0),
+            create_bound: Mutex::new(Duration::from_nanos(
+                StreamTimings::default().create_bound_ns,
+            )),
         })
+    }
+
+    /// The stream's bound on a create (`StreamTimings::create_bound_ns`), for a host that
+    /// changes it from the default: a create fits its hardware retry inside it, so the software
+    /// stopgap still arrives in time.
+    pub fn set_create_bound(&self, bound: Duration) {
+        *lock(&self.create_bound) = bound;
     }
 
     /// The rate control later sessions are created with (the bench's `--rate-control`).
@@ -273,6 +297,8 @@ impl EncoderFactory for MfEncoderFactory {
         if spec.adapter.is_some_and(|l| l != self.gpu.luid) {
             return Err(MediaError::Unsupported);
         }
+        // The stream stops waiting at this point; the hardware retry is fitted before it.
+        let deadline = Instant::now() + *lock(&self.create_bound);
         // The executor's helper thread: join the process MTA for the MFT's lifetime calls.
         let _apartment = Apartment::mta().map_err(|_| MediaError::Internal)?;
         let (rate_control, peak) = *lock(&self.rate_control);
@@ -287,13 +313,14 @@ impl EncoderFactory for MfEncoderFactory {
         };
         // The first hardware encoder that configures; the software encoder only when hardware
         // is not available, or failed twice with the closing sessions waited for in between
-        // (a driver's session limit can refuse a new session while the old one is released).
-        let created = mf::create_h264(&self.gpu, &params, &|| {
-            self.wait_sessions(HARDWARE_RETRY_WAIT);
+        // (a driver's session limit can refuse a new session while the old one is released),
+        // all within the time the stream waits for the create.
+        let created = mf::create_h264(&self.gpu, &params, deadline, HARDWARE_RETRY_WAIT, &|wait| {
+            self.wait_sessions(wait);
         });
         {
             let mut s = lock(&self.stats);
-            s.errors.extend(created.errors);
+            push_errors(&mut s.errors, created.errors);
             if created.device_lost {
                 return Err(MediaError::DeviceLost);
             }
@@ -301,7 +328,7 @@ impl EncoderFactory for MfEncoderFactory {
         let mut encoder = match created.encoder {
             Ok(encoder) => encoder,
             Err(e) => {
-                lock(&self.stats).errors.push(format!("no encoder: {e}"));
+                push_errors(&mut lock(&self.stats).errors, [format!("no encoder: {e}")]);
                 return Err(MediaError::EncoderFailed { recoverable: false });
             }
         };
@@ -580,10 +607,7 @@ impl Inner {
     }
 
     fn record_error(&self, error: String) {
-        let mut s = lock(&self.stats);
-        if s.errors.len() < 50 {
-            s.errors.push(error);
-        }
+        push_errors(&mut lock(&self.stats).errors, [error]);
     }
 
     /// A session-ending MFT error. Later submits fail with it; every frame in the encoder is

@@ -19,6 +19,7 @@ use crate::model::{DrainReport, ProbeReport, RateChange};
 use crate::stats::summarize_ns;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
+use streamcore_video::StreamTimings;
 use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, ID3D11Texture2D};
 
 const MAX_INPUTS: u64 = 8;
@@ -298,8 +299,16 @@ fn probe(
     let _apartment = Apartment::mta().map_err(err("CoInitializeEx"))?;
     let gpu = Gpu::create(Some(luid)).map_err(err("D3D11 device"))?;
     // As a stream's create: hardware first, the software encoder only for a stated reason. No
-    // session of this process is closing here, so the retry needs no wait.
-    let created = create_h264(&gpu, &params, &|| {});
+    // session of this process is closing here, so the retry needs no wait; the stream's
+    // default bound on a create applies.
+    let bound = Duration::from_nanos(StreamTimings::default().create_bound_ns);
+    let created = create_h264(
+        &gpu,
+        &params,
+        Instant::now() + bound,
+        Duration::ZERO,
+        &|_| {},
+    );
     if created.device_lost {
         return Err(format!(
             "create encoder: the device was lost ({})",
