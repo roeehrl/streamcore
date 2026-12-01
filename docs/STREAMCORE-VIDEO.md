@@ -678,7 +678,8 @@ Desktop Duplication or GDI (on their own thread) when WGC shows nothing, and dua
   at most 4 worker threads and never more than half the logical processors, peak-constrained
   VBR at twice the mean in place of the unconstrained VBR of 6.3.1, each value read back). A
   rate change moves the peak with the mean, at the same multiple, the peak first when the rate
-  rises and the mean first when it falls, and reads both back. If the encoder gives no output
+  rises and the mean first when it falls, and reads both back; the next change starts from what
+  the encoder took, and a step that is refused never leaves the mean above the peak. If the encoder gives no output
   for an input (its low-latency mode is not in effect) it is drained at once, so a still
   screen's last frame comes out. Its `EncoderCaps` say `hardware: false` and advertise the
   ceiling above, 1920x1080 at 30 fps, read as two bounds each on its own (at most 1920x1080

@@ -427,11 +427,13 @@ pub fn run(
     }
     if let Some(c) = &session.rate {
         notes.push(format!(
-            "last rate change: mean {} (readback {}), peak {} (readback {}){}",
+            "last rate change: mean {} (readback {}), peak {} (readback {}), in effect {} / {}{}",
             c.mean,
             c.mean_readback.as_deref().unwrap_or("-"),
             c.peak.map_or("-".into(), |p| p.to_string()),
             c.peak_readback.as_deref().unwrap_or("-"),
+            c.mean_in_effect,
+            c.peak_in_effect.map_or("-".into(), |p| p.to_string()),
             if c.refused.is_empty() {
                 String::new()
             } else {

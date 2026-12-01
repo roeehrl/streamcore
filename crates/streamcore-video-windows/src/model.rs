@@ -113,6 +113,12 @@ pub struct RateChange {
     pub peak_readback: Option<String>,
     /// What the encoder refused, if anything.
     pub refused: Vec<String>,
+    /// The mean and peak in effect after the change: the values the encoder took, which the
+    /// next change starts from (`mean` and `peak` when nothing was refused).
+    #[serde(default)]
+    pub mean_in_effect: u32,
+    #[serde(default)]
+    pub peak_in_effect: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

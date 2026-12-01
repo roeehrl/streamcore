@@ -111,7 +111,9 @@ encoder exists. `win::probe::run` is the bench's full probe, which also times th
     frames and moves `AVEncCommonMaxBitRate` with it at the same multiple, the peak first when
     the rate rises and the mean first when it falls, so the pair is valid after each step; both
     are read back into `SessionStats::rate`, and a value the encoder refuses is reported there
-    and in the session's errors. An input that gives no output (the encoder's low-latency mode
+    and in the session's errors. The next change starts from the values the encoder took
+    (`RateChange::mean_in_effect`, `peak_in_effect`): a refused peak on a rise holds the mean at
+    the peak in effect, and a refused mean on a fall leaves the peak where it was. An input that gives no output (the encoder's low-latency mode
     is not in effect) is drained at once (`MFT_MESSAGE_COMMAND_DRAIN`, then `ProcessOutput`
     until it needs more input), so a still screen's last frame comes out.
   - *What a host is told.* `EncoderCaps::hardware` and `EncoderInfo::hardware` are false, and

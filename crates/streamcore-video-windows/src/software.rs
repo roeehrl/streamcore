@@ -137,6 +137,63 @@ pub fn mean_under_peak(mean: u32, old_peak: Option<u32>, peak_moved: bool) -> u3
     }
 }
 
+/// The mean and peak bitrate a session's encoder holds: the values it was last set to that it
+/// took, not the ones last asked for. `peak` is `None` for a session without a peak.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RateInEffect {
+    pub mean: u32,
+    pub peak: Option<u32>,
+}
+
+/// Which value one step of a rate change sets: `AVEncCommonMeanBitRate` or
+/// `AVEncCommonMaxBitRate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RateValue {
+    Mean,
+    Peak,
+}
+
+/// One rate change, from the pair in effect (`now`) to the mean `mean` and, for a session with a
+/// peak, the peak `peak` that goes with it. `set` sets one value on the encoder and says whether
+/// the encoder took it. Returns the pair in effect afterwards, counting only what was taken.
+///
+/// A rising mean moves the peak first; if the peak is refused the mean is held at the peak in
+/// effect (`mean_under_peak`). A falling (or equal) mean goes first, and the peak follows only
+/// when the mean was taken: lowering the peak under a mean the encoder still holds would leave
+/// it with a mean above its peak.
+pub fn change_rate(
+    now: RateInEffect,
+    mean: u32,
+    peak: Option<u32>,
+    mut set: impl FnMut(RateValue, u32) -> bool,
+) -> RateInEffect {
+    let mut after = now;
+    if peak_before_mean(now.mean, mean) {
+        let peak_moved = match peak {
+            Some(p) => {
+                let taken = set(RateValue::Peak, p);
+                if taken {
+                    after.peak = Some(p);
+                }
+                taken
+            }
+            None => true,
+        };
+        let held = mean_under_peak(mean, now.peak, peak_moved);
+        if set(RateValue::Mean, held) {
+            after.mean = held;
+        }
+    } else if set(RateValue::Mean, mean) {
+        after.mean = mean;
+        if let Some(p) = peak
+            && set(RateValue::Peak, p)
+        {
+            after.peak = Some(p);
+        }
+    }
+    after
+}
+
 /// Why a hardware encoder was not created, from the `HRESULT` of the failed call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HardwareFailure {
@@ -558,6 +615,149 @@ mod tests {
             };
             assert!(mean <= peak, "{old} -> {new}");
             assert!(new <= new_peak);
+        }
+    }
+
+    /// Runs `change_rate` on an encoder that refuses the values `refuses` says, returning the
+    /// pair in effect, the steps asked for in order, and whether the encoder held a mean above
+    /// its peak at any step.
+    fn change_on(
+        now: RateInEffect,
+        mean: u32,
+        peak: Option<u32>,
+        mut refuses: impl FnMut(RateValue, u32) -> bool,
+    ) -> (RateInEffect, Vec<(RateValue, u32)>, bool) {
+        let mut held = now;
+        let mut steps = Vec::new();
+        let mut inverted = false;
+        let after = change_rate(now, mean, peak, |value, v| {
+            steps.push((value, v));
+            if refuses(value, v) {
+                return false;
+            }
+            match value {
+                RateValue::Mean => held.mean = v,
+                RateValue::Peak => held.peak = Some(v),
+            }
+            inverted |= held.peak.is_some_and(|p| held.mean > p);
+            true
+        });
+        assert_eq!(
+            after, held,
+            "the pair returned is the pair the encoder holds"
+        );
+        (after, steps, inverted)
+    }
+
+    const M: u32 = 1_000_000;
+
+    #[test]
+    fn a_rate_change_that_is_taken_moves_both_values() {
+        use RateValue::{Mean, Peak};
+        let now = RateInEffect {
+            mean: 4 * M,
+            peak: Some(8 * M),
+        };
+        let (after, steps, inverted) = change_on(now, 12 * M, Some(24 * M), |_, _| false);
+        assert_eq!(steps, [(Peak, 24 * M), (Mean, 12 * M)]);
+        assert_eq!(after.mean, 12 * M);
+        assert_eq!(after.peak, Some(24 * M));
+        assert!(!inverted);
+        let (after, steps, inverted) = change_on(after, 2 * M, Some(4 * M), |_, _| false);
+        assert_eq!(steps, [(Mean, 2 * M), (Peak, 4 * M)]);
+        assert_eq!(after.peak, Some(4 * M));
+        assert!(!inverted);
+        // A session without a peak sets the mean alone.
+        let plain = RateInEffect {
+            mean: 4 * M,
+            peak: None,
+        };
+        let (after, steps, _) = change_on(plain, 6 * M, None, |_, _| false);
+        assert_eq!(steps, [(Mean, 6 * M)]);
+        assert_eq!(
+            after,
+            RateInEffect {
+                mean: 6 * M,
+                peak: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_falling_mean_that_is_refused_leaves_the_peak_alone() {
+        // Mean 8M, peak 16M, asked 2M: the mean is refused. Lowering the peak to 4M anyway would
+        // leave the encoder at a mean of 8M over a peak of 4M.
+        let now = RateInEffect {
+            mean: 8 * M,
+            peak: Some(16 * M),
+        };
+        let (after, steps, inverted) =
+            change_on(now, 2 * M, Some(4 * M), |value, _| value == RateValue::Mean);
+        assert_eq!(steps, [(RateValue::Mean, 2 * M)]);
+        assert_eq!(after, now);
+        assert!(!inverted);
+        // The mean taken and the peak refused: a lower mean under the old peak, still valid.
+        let (after, _, inverted) =
+            change_on(now, 2 * M, Some(4 * M), |value, _| value == RateValue::Peak);
+        assert_eq!(
+            after,
+            RateInEffect {
+                mean: 2 * M,
+                peak: Some(16 * M)
+            }
+        );
+        assert!(!inverted);
+    }
+
+    #[test]
+    fn a_held_mean_is_what_the_next_change_starts_from() {
+        // Mean 4M, peak 8M, asked 12M with a peak of 24M that is refused: the mean is held at 8M.
+        let now = RateInEffect {
+            mean: 4 * M,
+            peak: Some(8 * M),
+        };
+        let refuse_peaks = |value, _| value == RateValue::Peak;
+        let (after, _, inverted) = change_on(now, 12 * M, Some(24 * M), refuse_peaks);
+        assert_eq!(
+            after,
+            RateInEffect {
+                mean: 8 * M,
+                peak: Some(8 * M)
+            }
+        );
+        assert!(!inverted);
+        // The next rise starts from what is in effect (8M under 8M), not from the 12M asked: a
+        // refused peak again holds the mean at 8M, not at the 24M the 12M would have implied.
+        let (next, steps, inverted) = change_on(after, 16 * M, Some(32 * M), refuse_peaks);
+        assert_eq!(steps, [(RateValue::Peak, 32 * M), (RateValue::Mean, 8 * M)]);
+        assert_eq!(next, after);
+        assert!(!inverted);
+        // And a fall from the held mean goes mean first, as a fall should.
+        let (_, steps, inverted) = change_on(after, 6 * M, Some(12 * M), |_, _| false);
+        assert_eq!(steps[0], (RateValue::Mean, 6 * M));
+        assert!(!inverted);
+    }
+
+    #[test]
+    fn no_refusal_pattern_leaves_a_mean_above_its_peak() {
+        let rates = [M, 2 * M, 4 * M, 8 * M, 12 * M, 16 * M];
+        // Every pattern of refusals over two steps, from every start, to every rate.
+        for &from in &rates {
+            for &to in &rates {
+                for pattern in 0..4u32 {
+                    let now = RateInEffect {
+                        mean: from,
+                        peak: Some(from * 2),
+                    };
+                    let mut step = 0;
+                    let (after, _, inverted) = change_on(now, to, Some(to * 2), |_, _| {
+                        step += 1;
+                        pattern & (1 << (step - 1)) != 0
+                    });
+                    assert!(!inverted, "{from} -> {to}, refusals {pattern:#b}");
+                    assert!(after.peak.is_some_and(|p| after.mean <= p));
+                }
+            }
         }
     }
 

@@ -762,6 +762,11 @@ enum Cmd {
 /// How long `flush` waits for a synchronous MFT's pump thread (the caller bounds it further).
 const SYNC_FLUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How many times in a row a synchronous MFT's pump asks for output again after an output type
+/// change gave nothing definite (`Pulled::Pending`), before it takes the MFT as having nothing
+/// more (and says so once in a note).
+const SYNC_PENDING_PULLS: u32 = 4;
+
 /// The callers' side of a synchronous MFT: the channel to its pump thread and the readback.
 struct SyncSide {
     /// `None` once `shutdown` has closed the channel, which ends the pump.
@@ -799,8 +804,9 @@ pub struct Encoder {
     closing: Arc<AtomicBool>,
     /// `Some` for a synchronous MFT.
     sync: Option<SyncSide>,
-    /// The mean bitrate last asked for.
-    mean: AtomicU32,
+    /// The mean and peak bitrate in effect (an asynchronous MFT's; a synchronous one's pump
+    /// keeps its own from these): what the encoder took, not what was last asked for.
+    rate: Mutex<software::RateInEffect>,
     /// The session's first mean and peak bitrate, when it has a peak
     /// (`AVEncCommonMaxBitRate`): the peak keeps that multiple of the mean (`set_bitrate`).
     peak: Option<(u32, u32)>,
@@ -1164,7 +1170,10 @@ impl Encoder {
             setup,
             closing: Arc::default(),
             sync,
-            mean: AtomicU32::new(p.bitrate),
+            rate: Mutex::new(software::RateInEffect {
+                mean: p.bitrate,
+                peak: p.max_bitrate,
+            }),
             peak: p.max_bitrate.map(|peak| (p.bitrate, peak)),
             last_rate: Mutex::default(),
             hardware_retry: None,
@@ -1265,8 +1274,15 @@ impl Encoder {
         if let Some(sync) = &self.sync {
             return sync.send(Cmd::Bitrate(bitrate));
         }
-        let old = self.mean.swap(bitrate, Ordering::AcqRel);
-        let change = apply_rate(api, old, bitrate, self.peak);
+        let change = {
+            let mut rate = self.rate.lock().unwrap_or_else(|p| p.into_inner());
+            let change = apply_rate(api, *rate, bitrate, self.peak);
+            *rate = software::RateInEffect {
+                mean: change.mean_in_effect,
+                peak: change.peak_in_effect,
+            };
+            change
+        };
         let refused = change.refused.join("; ");
         *self.last_rate.lock().unwrap_or_else(|p| p.into_inner()) = Some(change);
         if refused.is_empty() {
@@ -1372,7 +1388,9 @@ impl Encoder {
                 drained: Cell::new(false),
                 drain_noted: Cell::new(false),
                 drain_asked: Cell::new(false),
-                mean: Cell::new(self.mean.load(Ordering::Acquire)),
+                pending: Cell::new(0),
+                pending_noted: Cell::new(false),
+                rate: Cell::new(*self.rate.lock().unwrap_or_else(|p| p.into_inner())),
                 peak: self.peak,
                 retry_at: Cell::new(self.hardware_retry.map(|after| Instant::now() + after)),
             }),
@@ -1499,8 +1517,12 @@ struct SyncPump {
     drain_noted: Cell<bool>,
     /// `Encoder::drain` asked for this drain: `DrainComplete` follows its last output.
     drain_asked: Cell<bool>,
-    /// The mean bitrate last set, and the session's first mean and peak (`Encoder::peak`).
-    mean: Cell<u32>,
+    /// Pulls in a row that adopted a new output type and gave nothing definite.
+    pending: Cell<u32>,
+    /// The note about giving up on those was given.
+    pending_noted: Cell<bool>,
+    /// The mean and peak in effect, and the session's first mean and peak (`Encoder::peak`).
+    rate: Cell<software::RateInEffect>,
     peak: Option<(u32, u32)>,
     /// When a stopgap session reports `RetryHardware` (`Encoder::retry_hardware_after`).
     retry_at: Cell<Option<Instant>>,
@@ -1529,39 +1551,53 @@ fn read_codec_value(api: &ICodecAPI, key: &GUID) -> Option<String> {
     text
 }
 
-/// Changes the mean bitrate from `old` to `mean` and, for a session with a peak (`peak`: its
-/// first mean and peak), the peak with it, in the order that keeps the pair valid; then reads
-/// both back. A rising rate whose new peak is refused gets a mean no higher than the peak in
-/// effect (`software::mean_under_peak`), said in `refused`. Call it on a thread that may call
-/// the MFT.
-fn apply_rate(api: &ICodecAPI, old: u32, mean: u32, peak: Option<(u32, u32)>) -> RateChange {
-    let scaled =
-        |m| peak.map(|(first_mean, first_peak)| software::scaled_peak(m, first_mean, first_peak));
-    let (new_peak, old_peak) = (scaled(mean), scaled(old));
-    let mut refused = Vec::new();
-    let mut set = |key: &GUID, value: u32, name: &str| match set_codec_value(api, key, value) {
-        Ok(()) => true,
-        Err(e) => {
-            refused.push(format!("{name} {value} refused: {e}"));
-            false
-        }
-    };
+/// Changes the mean bitrate from the pair in effect (`now`) to `mean` and, for a session with a
+/// peak (`peak`: its first mean and peak), the peak with it, in the order that keeps the pair
+/// valid (`software::change_rate`); then reads both back. A rising rate whose new peak is refused
+/// gets a mean no higher than the peak in effect, and a falling one whose mean is refused keeps
+/// its peak, both said in `refused`. The pair in effect afterwards counts only the values the
+/// encoder took. Call it on a thread that may call the MFT.
+fn apply_rate(
+    api: &ICodecAPI,
+    now: software::RateInEffect,
+    mean: u32,
+    peak: Option<(u32, u32)>,
+) -> RateChange {
+    let new_peak =
+        peak.map(|(first_mean, first_peak)| software::scaled_peak(mean, first_mean, first_peak));
     let max = &CODECAPI_AVEncCommonMaxBitRate;
     let mean_key = &CODECAPI_AVEncCommonMeanBitRate;
-    if software::peak_before_mean(old, mean) {
-        let peak_moved = new_peak.is_none_or(|p| set(max, p, "AVEncCommonMaxBitRate"));
-        let held = software::mean_under_peak(mean, old_peak, peak_moved);
-        set(mean_key, held, "AVEncCommonMeanBitRate");
-        if held != mean {
-            refused.push(format!(
-                "AVEncCommonMeanBitRate held at {held}, the peak still in effect"
-            ));
+    let mut refused = Vec::new();
+    let mut mean_asked = None;
+    let after = software::change_rate(now, mean, new_peak, |value, v| {
+        let (key, name) = match value {
+            software::RateValue::Mean => {
+                mean_asked = Some(v);
+                (mean_key, "AVEncCommonMeanBitRate")
+            }
+            software::RateValue::Peak => (max, "AVEncCommonMaxBitRate"),
+        };
+        match set_codec_value(api, key, v) {
+            Ok(()) => true,
+            Err(e) => {
+                refused.push(format!("{name} {v} refused: {e}"));
+                false
+            }
         }
-    } else {
-        set(mean_key, mean, "AVEncCommonMeanBitRate");
-        if let Some(p) = new_peak {
-            set(max, p, "AVEncCommonMaxBitRate");
-        }
+    });
+    if let Some(held) = mean_asked.filter(|held| *held != mean) {
+        refused.push(format!(
+            "AVEncCommonMeanBitRate held at {held}, the peak still in effect"
+        ));
+    }
+    if let (Some(p), Some(old)) = (new_peak, now.peak)
+        && after.peak != Some(p)
+        && !software::peak_before_mean(now.mean, mean)
+        && after.mean != mean
+    {
+        refused.push(format!(
+            "AVEncCommonMaxBitRate {p} not set, left at {old}: the lower mean was refused"
+        ));
     }
     RateChange {
         mean,
@@ -1569,6 +1605,8 @@ fn apply_rate(api: &ICodecAPI, old: u32, mean: u32, peak: Option<(u32, u32)>) ->
         mean_readback: read_codec_value(api, mean_key),
         peak_readback: new_peak.and_then(|_| read_codec_value(api, max)),
         refused,
+        mean_in_effect: after.mean,
+        peak_in_effect: after.peak,
     }
 }
 
@@ -1600,7 +1638,31 @@ impl EventPump {
         };
         loop {
             if sync.draining.get() {
-                match self.process_output() {
+                let pulled = match self.process_output() {
+                    // The output type changed and the call after it gave nothing definite: the
+                    // MFT may still hold a frame, so this is not "needs more input". Ask again,
+                    // a few times, before taking it at its word.
+                    Ok(Pulled::Pending) => {
+                        let tries = sync.pending.get() + 1;
+                        if tries < SYNC_PENDING_PULLS {
+                            sync.pending.set(tries);
+                            continue;
+                        }
+                        sync.pending.set(0);
+                        if !sync.pending_noted.replace(true) {
+                            return MfEvent::Note(format!(
+                                "the software encoder changed its output type and gave nothing \
+                                 in {SYNC_PENDING_PULLS} calls after: taken as having nothing more"
+                            ));
+                        }
+                        Ok(None)
+                    }
+                    Ok(Pulled::Output(o)) => Ok(Some(o)),
+                    Ok(Pulled::Nothing) => Ok(None),
+                    Err(e) => Err(e),
+                };
+                sync.pending.set(0);
+                match pulled {
                     Ok(Some(o)) => {
                         sync.outputs.set(sync.outputs.get() + 1);
                         return MfEvent::Output(o);
@@ -1686,8 +1748,12 @@ impl EventPump {
                 }
                 Cmd::Bitrate(bitrate) => {
                     if let Some(api) = &sync.codec_api {
-                        let old = sync.mean.replace(bitrate);
-                        return MfEvent::Rate(apply_rate(api, old, bitrate, sync.peak));
+                        let change = apply_rate(api, sync.rate.get(), bitrate, sync.peak);
+                        sync.rate.set(software::RateInEffect {
+                            mean: change.mean_in_effect,
+                            peak: change.peak_in_effect,
+                        });
+                        return MfEvent::Rate(change);
                     }
                 }
                 Cmd::Drain => {
@@ -1815,8 +1881,9 @@ impl EventPump {
             MfEvent::NeedInput
         } else if ty == METransformHaveOutput {
             match self.process_output() {
-                Ok(Some(o)) => MfEvent::Output(o),
-                Ok(None) => MfEvent::NoOutput,
+                Ok(Pulled::Output(o)) => MfEvent::Output(o),
+                // The next METransformHaveOutput brings what is pending.
+                Ok(Pulled::Nothing | Pulled::Pending) => MfEvent::NoOutput,
                 // A HaveOutput queued before END_STREAMING fails once the MFT is shut down
                 // (E_UNEXPECTED): the stream is closing, so it is not reported as an error.
                 Err(_) if closing() => MfEvent::Shutdown,
@@ -1829,18 +1896,19 @@ impl EventPump {
         }
     }
 
-    /// `ProcessOutput` for a `METransformHaveOutput`. On `MF_E_TRANSFORM_STREAM_CHANGE` the new
-    /// output type is adopted and `ProcessOutput` called again, as MF's contract asks. Quick Sync
-    /// answers that retry with E_UNEXPECTED (or "need more input") and sends the pending frame
-    /// with its next `METransformHaveOutput`: both mean "wait for the event", not an error.
-    fn process_output(&self) -> Result<Option<Output>> {
+    /// `ProcessOutput` for a `METransformHaveOutput`, or a synchronous MFT's pull. On
+    /// `MF_E_TRANSFORM_STREAM_CHANGE` the new output type is adopted and `ProcessOutput` called
+    /// again, as MF's contract asks. Quick Sync answers that retry with E_UNEXPECTED (or "need
+    /// more input") and sends the pending frame with its next `METransformHaveOutput`: both mean
+    /// "wait for the event", not an error, and are `Pulled::Pending`, as is a second type change.
+    fn process_output(&self) -> Result<Pulled> {
         match self.process_output_once()? {
-            Step::Output(o) => Ok(Some(o)),
-            Step::Nothing => Ok(None),
+            Step::Output(o) => Ok(Pulled::Output(o)),
+            Step::Nothing => Ok(Pulled::Nothing),
             Step::StreamChange => match self.process_output_once() {
-                Ok(Step::Output(o)) => Ok(Some(o)),
-                Ok(Step::Nothing | Step::StreamChange) => Ok(None),
-                Err(e) if e.code() == E_UNEXPECTED => Ok(None),
+                Ok(Step::Output(o)) => Ok(Pulled::Output(o)),
+                Ok(Step::Nothing | Step::StreamChange) => Ok(Pulled::Pending),
+                Err(e) if e.code() == E_UNEXPECTED => Ok(Pulled::Pending),
                 Err(e) => Err(e),
             },
         }
@@ -1915,6 +1983,16 @@ impl EventPump {
             h4_ns,
         }))
     }
+}
+
+/// What `EventPump::process_output` gave.
+enum Pulled {
+    Output(Output),
+    /// No output: the MFT needs more input (or gave no sample).
+    Nothing,
+    /// The output type changed and the call after it gave nothing definite: a frame may still
+    /// come (with the next event, or the next call for a synchronous MFT).
+    Pending,
 }
 
 /// What one `ProcessOutput` call gave.
