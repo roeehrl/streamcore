@@ -7,7 +7,9 @@
 //!   Not implemented in the spike.
 //!
 //! Order: C if the display adapter has a hardware H.264 MFT, else A on a discrete adapter with
-//! one, else A on any other hardware adapter with one, else the software MFT (≤ 1080p30).
+//! one, else A on any other hardware adapter with one, else the software MFT (≤ 1080p30) fed
+//! from the display adapter, where capture and convert then run. The last step always has an
+//! answer, so every output that an adapter drives gets a stream.
 
 use crate::model::{AdapterInfo, AdapterReport};
 use serde::{Deserialize, Serialize};
@@ -25,7 +27,8 @@ pub struct Choice {
     pub option: HybridOption,
     /// Adapter (LUID) WGC captures on.
     pub capture_adapter: String,
-    /// Adapter (LUID) that encodes; empty for the software MFT.
+    /// Adapter (LUID) the encoder is created on. For the software MFT, which runs on the CPU,
+    /// the adapter whose device converts each frame and hands it over: the display's own.
     pub encode_adapter: String,
     pub reason: String,
 }
@@ -48,11 +51,7 @@ pub fn choose(report: &AdapterReport, monitor_index: u32) -> Option<Choice> {
     let make = |option, encode: &str, reason: &str| Choice {
         monitor_index,
         option,
-        capture_adapter: if encode.is_empty() {
-            display.luid.clone()
-        } else {
-            encode.to_string()
-        },
+        capture_adapter: encode.to_string(),
         encode_adapter: encode.to_string(),
         reason: reason.to_string(),
     };
@@ -83,8 +82,8 @@ pub fn choose(report: &AdapterReport, monitor_index: u32) -> Option<Choice> {
     }
     Some(make(
         HybridOption::Software,
-        "",
-        "no hardware H.264 MFT: software MFT, capped at 1080p30",
+        &display.luid,
+        "no hardware H.264 MFT: software MFT fed from the display adapter, planned at 1080p30",
     ))
 }
 
@@ -176,19 +175,43 @@ mod tests {
     #[test]
     fn no_mft_falls_back_to_software() {
         let r = report(vec![adapter("vm", 0, false, false, &[0])]);
+        let c = choose(&r, 0).unwrap_or_else(|| panic!("no choice"));
+        assert_eq!(c.option, HybridOption::Software);
+        // The software choice names the adapter the stream's device is created on.
         assert_eq!(
-            choose(&r, 0).map(|c| c.option),
-            Some(HybridOption::Software)
+            (c.capture_adapter.as_str(), c.encode_adapter.as_str()),
+            ("vm", "vm")
         );
     }
 
     #[test]
     fn software_adapter_never_encodes() {
         let r = report(vec![adapter("basic", 0, true, true, &[0])]);
-        assert_eq!(
-            choose(&r, 0).map(|c| c.option),
-            Some(HybridOption::Software)
-        );
+        let c = choose(&r, 0).unwrap_or_else(|| panic!("no choice"));
+        assert_eq!(c.option, HybridOption::Software);
+        assert_eq!(c.encode_adapter, "basic");
+    }
+
+    #[test]
+    fn software_is_the_last_step_and_always_names_an_adapter() {
+        // A hardware encoder anywhere comes first: on the display adapter, then on another.
+        let both = report(vec![
+            adapter("basic", 0, true, false, &[0]),
+            adapter("dgpu", 8192, false, true, &[]),
+        ]);
+        assert_eq!(choose(&both, 0).map(|c| c.option), Some(HybridOption::A));
+        // With none, every output still gets a choice, on its own display adapter.
+        let none = report(vec![
+            adapter("one", 0, false, false, &[0]),
+            adapter("two", 4096, false, false, &[1]),
+        ]);
+        let choices = choose_all(&none);
+        assert_eq!(choices.len(), 2);
+        for (c, luid) in choices.iter().zip(["one", "two"]) {
+            assert_eq!(c.option, HybridOption::Software);
+            assert_eq!(c.encode_adapter, luid);
+            assert_eq!(c.capture_adapter, luid);
+        }
     }
 
     #[test]

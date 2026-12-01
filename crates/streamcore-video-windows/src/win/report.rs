@@ -4,7 +4,7 @@
 
 use super::os_build;
 use super::sys::d3d::{Gpu, enumerate_adapters};
-use super::sys::mf::{enumerate_h264, hardware_h264};
+use super::sys::mf::{hardware_h264, software_h264};
 use super::sys::vp::VideoProcessor;
 use crate::model::{AdapterInfo, AdapterReport, OutputInfo};
 use windows::Foundation::Metadata::ApiInformation;
@@ -80,9 +80,7 @@ pub fn build() -> AdapterReport {
         }
         report.adapters.push(info);
     }
-    report.software_encoders = enumerate_h264(false, None)
-        .map(|l| l.into_iter().map(|c| c.info).collect())
-        .unwrap_or_default();
+    report.software_encoders = software_h264().into_iter().map(|c| c.info).collect();
     report.policy = crate::policy::choose_all(&report);
     report
 }
@@ -144,21 +142,48 @@ pub fn print(r: &AdapterReport) {
         if let Some(e) = &a.encoder_enum_error {
             println!("  encoder enumeration error: {e}");
         }
+        // As `EncoderFactory::probe` lists them: a create uses the first that configures, the
+        // next hardware one when it fails, and software only for a stated reason.
+        let order: Vec<String> = a
+            .encoders
+            .iter()
+            .chain(&r.software_encoders)
+            .enumerate()
+            .map(|(i, e)| {
+                let tier = if e.hardware { "hardware" } else { "software" };
+                format!("{} {} ({tier})", i + 1, e.name)
+            })
+            .collect();
+        println!(
+            "  create order: {}; software only when no hardware encoder is listed, every one \
+             refuses the stream, or one fails to start twice",
+            order.join(", ")
+        );
     }
     println!();
     for e in &r.software_encoders {
-        println!("software encoder {} {}", e.codec, e.name);
+        println!(
+            "software encoder {} {}{}  (the last fallback, after every hardware encoder)",
+            e.codec,
+            e.name,
+            if e.direct {
+                "  (created from its class id: Media Foundation did not list it)"
+            } else {
+                ""
+            }
+        );
     }
     for c in &r.policy {
         println!(
-            "policy: monitor {} -> option {:?}, capture on {}, encode on {} ({})",
+            "policy: monitor {} -> option {:?}, capture on {}, encode on {}{} ({})",
             c.monitor_index,
             c.option,
             c.capture_adapter,
-            if c.encode_adapter.is_empty() {
-                "software"
+            c.encode_adapter,
+            if c.option == crate::policy::HybridOption::Software {
+                " (software encoder)"
             } else {
-                &c.encode_adapter
+                ""
             },
             c.reason
         );

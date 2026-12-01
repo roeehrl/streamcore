@@ -31,7 +31,8 @@ pub struct EncoderInfo {
     pub hardware: bool,
     pub vendor_id: Option<String>,
     /// Created from its registration (`CoCreateInstance`) because Media Foundation's
-    /// enumeration listed no hardware encoder for the adapter.
+    /// enumeration listed no hardware encoder for the adapter (or, for the software encoder,
+    /// none at all).
     #[serde(default)]
     pub direct: bool,
 }
@@ -61,7 +62,8 @@ pub struct AdapterReport {
     pub wgc_supported: bool,
     pub min_update_interval_present: bool,
     pub adapters: Vec<AdapterInfo>,
-    /// Software (synchronous) H.264 encoder MFTs.
+    /// Software (synchronous) H.264 encoder MFTs: the last fallback, after every adapter's
+    /// hardware encoders.
     pub software_encoders: Vec<EncoderInfo>,
     /// What `policy::choose` picks for each output.
     pub policy: Vec<crate::policy::Choice>,
@@ -94,6 +96,29 @@ pub struct EncoderSetup {
     /// `MFT_OUTPUT_STREAM_PROVIDES_SAMPLES` on the output stream.
     pub provides_output_samples: bool,
     pub notes: Vec<String>,
+    /// For a software session: why no hardware encoder was used. `None` for a hardware session.
+    #[serde(default)]
+    pub hardware_skipped: Option<crate::software::HardwareSkip>,
+}
+
+/// One change of the bitrate on a running session, as asked and as the encoder then reported
+/// it (`ICodecAPI` values read back after the change).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateChange {
+    /// `AVEncCommonMeanBitRate` as asked.
+    pub mean: u32,
+    /// `AVEncCommonMaxBitRate` as asked, for a session with a peak (it moves with the mean).
+    pub peak: Option<u32>,
+    pub mean_readback: Option<String>,
+    pub peak_readback: Option<String>,
+    /// What the encoder refused, if anything.
+    pub refused: Vec<String>,
+    /// The mean and peak in effect after the change: the values the encoder took, which the
+    /// next change starts from (`mean` and `peak` when nothing was refused).
+    #[serde(default)]
+    pub mean_in_effect: u32,
+    #[serde(default)]
+    pub peak_in_effect: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -133,6 +158,33 @@ pub struct ProbeReport {
     pub errors: Vec<String>,
     /// The 1 ms timer period was requested, and what was applied.
     pub timer: TimerReport,
+    /// `--set-rate`: the bitrate changed on the running session after the timed frames.
+    #[serde(default)]
+    pub rate_change: Option<RateChange>,
+    /// Average access-unit size of the timed frames, and of the frames after the change.
+    #[serde(default)]
+    pub bytes_avg_before_rate_change: Option<usize>,
+    #[serde(default)]
+    pub bytes_avg_after_rate_change: Option<usize>,
+    /// Keyframes among the timed frames (the first frame, before them, is one).
+    #[serde(default)]
+    pub timed_keyframes: Option<u64>,
+    /// `--drain`: frames fed and then drained.
+    #[serde(default)]
+    pub drain: Option<DrainReport>,
+}
+
+/// `probe --drain`: inputs fed back to back without waiting for output, then a drain.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DrainReport {
+    pub inputs: u64,
+    /// Outputs that came before the drain was asked for, and after it.
+    pub outputs_before: u64,
+    pub outputs_after: u64,
+    /// The drain's completion was reported (`DrainComplete`).
+    pub complete: bool,
+    /// From the drain request to its completion.
+    pub ms: Option<f64>,
 }
 
 /// The 1 ms timer period (`--timer-period`): requested, `timeBeginPeriod(1)` accepted, and the

@@ -163,6 +163,7 @@ pub fn run(
         options.rate_control,
         options.peak(),
         None,
+        probe::Steps::default(),
     );
     let min_inputs = probe.as_ref().ok().and_then(|p| p.min_inputs_before_output);
     if let Err(e) = &probe {
@@ -287,7 +288,7 @@ pub fn run(
             bitrate_bps: bitrate,
             convert: ConvertPath::Convert,
             encoder_input: PixelFormat::Nv12,
-            encoder: "Media Foundation hardware H.264".into(),
+            encoder: "Media Foundation H.264".into(),
             color_out: mapping.map(SDR_DESKTOP, PixelFormat::Bgra, PixelFormat::Nv12),
             color_mapping: mapping,
             extensions: Vec::new(),
@@ -412,6 +413,34 @@ pub fn run(
     }
     let session = factory.stats();
     errors.extend(session.errors.iter().cloned());
+    // How the session was set up: which tier it is, and anything the encoder refused.
+    if let Some(setup) = &session.setup {
+        notes.extend(setup.notes.iter().map(|n| format!("encoder: {n}")));
+        notes.push(match setup.hardware_skipped {
+            Some(skip) => format!(
+                "encoder tier: software, hardware skipped: {skip:?} ({})",
+                skip.reason()
+            ),
+            None if setup.hardware => "encoder tier: hardware".into(),
+            None => "encoder tier: software".into(),
+        });
+    }
+    if let Some(c) = &session.rate {
+        notes.push(format!(
+            "last rate change: mean {} (readback {}), peak {} (readback {}), in effect {} / {}{}",
+            c.mean,
+            c.mean_readback.as_deref().unwrap_or("-"),
+            c.peak.map_or("-".into(), |p| p.to_string()),
+            c.peak_readback.as_deref().unwrap_or("-"),
+            c.mean_in_effect,
+            c.peak_in_effect.map_or("-".into(), |p| p.to_string()),
+            if c.refused.is_empty() {
+                String::new()
+            } else {
+                format!(", refused: {}", c.refused.join("; "))
+            }
+        ));
+    }
     if session.busy > 0 || session.held > 0 {
         notes.push(format!(
             "encoder inputs held for NeedInput {}, refused busy {}",
