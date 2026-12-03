@@ -1,0 +1,524 @@
+//! The rules of display capture's fallbacks (design doc 4.2), kept apart from the Windows calls so
+//! they are tested anywhere: the order the capture methods are tried in, which failures move a
+//! display to the next one, what a Desktop Duplication error means while it runs, and what a
+//! host is told about the method in effect.
+//!
+//! Windows.Graphics.Capture (WGC) comes first: it captures a display or a window on any adapter,
+//! and the compositor draws the pointer into it. Where WGC is not supported, fails, or delivers
+//! no frame, a display is captured with DXGI Desktop Duplication instead, which reads the
+//! output's desktop image on the adapter that drives it; the pointer comes separately and is
+//! drawn into the copy ([`crate::pointer`]). A window has WGC only.
+
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+/// How a display (or window) is captured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureMethod {
+    /// Windows.Graphics.Capture: a display or a window, on any adapter.
+    Wgc,
+    /// DXGI Desktop Duplication: a display, on the adapter that drives it, on a thread of its own.
+    DesktopDuplication,
+}
+
+impl CaptureMethod {
+    /// The method's name, for a note or a host's UI.
+    pub fn name(self) -> &'static str {
+        match self {
+            CaptureMethod::Wgc => "Windows.Graphics.Capture",
+            CaptureMethod::DesktopDuplication => "Desktop Duplication",
+        }
+    }
+}
+
+/// Which capture methods a display may use. A stream uses [`CaptureChoice::Auto`]; the others
+/// are the bench's `--capture`, to measure one method on a computer where an earlier one works.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptureChoice {
+    /// WGC first, then the fallbacks.
+    #[default]
+    Auto,
+    /// WGC only: a display it cannot capture gets no capture.
+    Wgc,
+    /// Desktop Duplication only, also where WGC works.
+    DesktopDuplication,
+}
+
+/// The methods a display is tried with, in order, the first that starts being used.
+pub fn order(choice: CaptureChoice) -> Vec<CaptureMethod> {
+    match choice {
+        CaptureChoice::Auto => vec![CaptureMethod::Wgc, CaptureMethod::DesktopDuplication],
+        CaptureChoice::Wgc => vec![CaptureMethod::Wgc],
+        CaptureChoice::DesktopDuplication => vec![CaptureMethod::DesktopDuplication],
+    }
+}
+
+/// Whether a window can be captured with `choice`: windows have WGC only.
+pub fn window_allowed(choice: CaptureChoice) -> bool {
+    order(choice).contains(&CaptureMethod::Wgc)
+}
+
+/// Why a method was passed over for the next one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureSkip {
+    /// Left out on purpose ([`CaptureChoice`]).
+    Forced,
+    /// WGC: `GraphicsCaptureSession::IsSupported` is false on this Windows.
+    NotSupported,
+    /// The method answered that it cannot capture this display (the `HRESULT`): not
+    /// implemented, not registered, not supported by the driver.
+    NotAvailable(u32),
+    /// The method failed otherwise (the `HRESULT`).
+    Failed(u32),
+    /// WGC started but delivered no frame within [`WGC_FIRST_FRAME_NS`].
+    NoFrames,
+    /// Desktop Duplication: the display is driven by another adapter than the stream's device.
+    OtherAdapter,
+    /// Desktop Duplication: the display is rotated, and duplication gives its image as the panel
+    /// scans it out, not upright.
+    Rotated,
+}
+
+impl CaptureSkip {
+    /// The reason in words, for a note.
+    pub fn reason(self) -> String {
+        match self {
+            CaptureSkip::Forced => "left out on request".into(),
+            CaptureSkip::NotSupported => "not supported on this Windows".into(),
+            CaptureSkip::NotAvailable(code) => format!("not available ({code:#010x})"),
+            CaptureSkip::Failed(code) => format!("failed ({code:#010x})"),
+            CaptureSkip::NoFrames => format!(
+                "delivered no frame in {} s",
+                WGC_FIRST_FRAME_NS / 1_000_000_000
+            ),
+            CaptureSkip::OtherAdapter => "the display is on another adapter".into(),
+            CaptureSkip::Rotated => "the display is rotated".into(),
+        }
+    }
+}
+
+/// A method passed over, and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassedOver {
+    pub method: CaptureMethod,
+    pub skip: CaptureSkip,
+}
+
+/// The capture method a capture is using, and the ones it passed over to get there. A host
+/// reads it to say which capture is in effect (`WgcCapture::last_in_effect`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureInEffect {
+    pub method: CaptureMethod,
+    pub passed_over: Vec<PassedOver>,
+}
+
+impl CaptureInEffect {
+    pub fn new(method: CaptureMethod) -> Self {
+        Self {
+            method,
+            passed_over: Vec::new(),
+        }
+    }
+
+    /// Whether the capture fell back from WGC.
+    pub fn fell_back(&self) -> bool {
+        self.method != CaptureMethod::Wgc
+    }
+
+    /// One line for a note: the method, then what was passed over and why.
+    pub fn describe(&self) -> String {
+        match self.passed_over.is_empty() {
+            true => self.method.name().to_string(),
+            false => format!("{}; {}", self.method.name(), self.reasons()),
+        }
+    }
+
+    /// What was passed over and why, for a note.
+    pub fn reasons(&self) -> String {
+        self.passed_over
+            .iter()
+            .map(|p| format!("{}: {}", p.method.name(), p.skip.reason()))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+/// What a failed capture call means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureFailure {
+    /// This method cannot capture here: trying it again changes nothing.
+    NotAvailable,
+    /// The GPU device was removed, reset or hung: no capture helps until it is rebuilt.
+    DeviceLost,
+    /// Anything else: it may work a moment later (the secure desktop is up, a mode change is in
+    /// progress, another process holds the output).
+    Transient,
+}
+
+/// `HRESULT`s that mean "this method cannot capture here": `E_NOTIMPL`, `E_NOINTERFACE`,
+/// `CLASS_E_CLASSNOTAVAILABLE`, `REGDB_E_CLASSNOTREG`, `ERROR_NOT_SUPPORTED`, `E_INVALIDARG`
+/// (Desktop Duplication on a device of another adapter), `DXGI_ERROR_NOT_FOUND` and
+/// `DXGI_ERROR_UNSUPPORTED` (a display-only driver, a hybrid laptop's other GPU).
+const NOT_AVAILABLE: [u32; 8] = [
+    0x8000_4001,
+    0x8000_4002,
+    0x8004_0111,
+    0x8004_0154,
+    0x8007_0032,
+    0x8007_0057,
+    0x887A_0002,
+    0x887A_0004,
+];
+
+/// `DXGI_ERROR_WAIT_TIMEOUT`: `AcquireNextFrame` saw no new frame in its time.
+pub const DXGI_ERROR_WAIT_TIMEOUT: u32 = 0x887A_0027;
+
+/// The kind of failure an `HRESULT` from a capture call is. A code that is not known to mean
+/// "cannot" counts as transient.
+pub fn classify_capture_error(hresult: u32) -> CaptureFailure {
+    if crate::software::is_device_lost_code(hresult) {
+        CaptureFailure::DeviceLost
+    } else if NOT_AVAILABLE.contains(&hresult) {
+        CaptureFailure::NotAvailable
+    } else {
+        CaptureFailure::Transient
+    }
+}
+
+/// What a method's failure to start leads to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterFailure {
+    /// The next method in the order, passing this one over for this reason.
+    Next(CaptureSkip),
+    /// The device is gone: report that, and start nothing.
+    DeviceLost,
+    /// No method is left (the choice allows only this one): the capture fails.
+    Stop(CaptureSkip),
+}
+
+/// Decides what follows `method` failing to start for `skip`, under `choice`. A lost device is
+/// never answered with another method, since every one needs the device; anything else, a
+/// transient failure too, moves to the next method if there is one, so a host is not left
+/// without a picture.
+pub fn after_failure(
+    method: CaptureMethod,
+    skip: CaptureSkip,
+    choice: CaptureChoice,
+) -> AfterFailure {
+    let lost = match skip {
+        CaptureSkip::NotAvailable(code) | CaptureSkip::Failed(code) => {
+            classify_capture_error(code) == CaptureFailure::DeviceLost
+        }
+        _ => false,
+    };
+    if lost {
+        return AfterFailure::DeviceLost;
+    }
+    let methods = order(choice);
+    // A method the choice left out is followed by the first one it allows.
+    let next = match methods.iter().position(|m| *m == method) {
+        Some(i) => methods.get(i + 1),
+        None => methods.first(),
+    };
+    match next {
+        Some(_) => AfterFailure::Next(skip),
+        None => AfterFailure::Stop(skip),
+    }
+}
+
+/// The skip an `HRESULT` from a failed start stands for.
+pub fn skip_for(hresult: u32) -> CaptureSkip {
+    match classify_capture_error(hresult) {
+        CaptureFailure::NotAvailable => CaptureSkip::NotAvailable(hresult),
+        _ => CaptureSkip::Failed(hresult),
+    }
+}
+
+/// How long a display capture started with WGC waits for its first frame before it moves to the
+/// next method. WGC delivers a display's current picture as soon as it starts, so nothing in
+/// this time means it will deliver nothing (a virtual display adapter, some remote sessions).
+pub const WGC_FIRST_FRAME_NS: u64 = 2_000_000_000;
+
+/// The first-frame watch of a WGC display capture, `since_start_ns` after its start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstFrame {
+    /// A frame arrived: nothing to watch.
+    Arrived,
+    /// None yet: look again in this many ns.
+    Wait(u64),
+    /// None in [`WGC_FIRST_FRAME_NS`]: move to the next method.
+    NoFrames,
+}
+
+pub fn first_frame(arrived: bool, since_start_ns: u64) -> FirstFrame {
+    if arrived {
+        FirstFrame::Arrived
+    } else if since_start_ns >= WGC_FIRST_FRAME_NS {
+        FirstFrame::NoFrames
+    } else {
+        FirstFrame::Wait(WGC_FIRST_FRAME_NS - since_start_ns)
+    }
+}
+
+/// A test failure injected into WGC (the bench's `--fail-wgc`), to exercise the fallbacks on a
+/// computer where WGC works.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InjectedWgcFailure {
+    /// The capture session fails to start with this `HRESULT`.
+    Start(u32),
+    /// The session starts and every frame it delivers is dropped unseen.
+    NoFrames,
+}
+
+/// The longest `AcquireNextFrame` waits at a time, so a stop is seen within it.
+pub const ACQUIRE_SLICE_MS: u32 = 100;
+
+/// What one Desktop Duplication error leads to while the capture runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DuplicationStep {
+    /// No new frame in the wait: wait again.
+    NoNewFrame,
+    /// The duplication is no longer valid (`DXGI_ERROR_ACCESS_LOST` after a desktop switch, a
+    /// mode change or the secure desktop, or any other error): make a new one.
+    Recreate,
+    /// Making a new one failed for a reason that passes: keep the last picture and try again
+    /// after this long.
+    Retry(Duration),
+    /// The method cannot capture this display any more: the next method, for this reason.
+    Next(CaptureSkip),
+    /// The device is gone: deliver nothing until the stream rebuilds it, looking again after
+    /// [`DEVICE_LOST_WAIT`].
+    DeviceLost,
+}
+
+/// How long a capture whose device was lost waits before it looks again.
+pub const DEVICE_LOST_WAIT: Duration = Duration::from_secs(1);
+
+/// The step after `AcquireNextFrame` failed with `hresult` (or a frame came that cannot be
+/// used: `DXGI_ERROR_UNSUPPORTED` for a desktop image in another format than BGRA).
+pub fn after_acquire(hresult: u32) -> DuplicationStep {
+    if hresult == DXGI_ERROR_WAIT_TIMEOUT {
+        return DuplicationStep::NoNewFrame;
+    }
+    match classify_capture_error(hresult) {
+        CaptureFailure::DeviceLost => DuplicationStep::DeviceLost,
+        CaptureFailure::NotAvailable => DuplicationStep::Next(CaptureSkip::NotAvailable(hresult)),
+        CaptureFailure::Transient => DuplicationStep::Recreate,
+    }
+}
+
+/// The step after making a new duplication failed with `hresult`, the `failures`-th time in a
+/// row (1 for the first). While the secure desktop or a lock screen is up, or a mode change is
+/// in progress, it fails with access denied or a code that passes, for as long as that lasts:
+/// the capture keeps its last picture and tries again, sooner at first, then once a second. An
+/// answer that it cannot capture moves to the next method.
+pub fn after_recreate(hresult: u32, failures: u32) -> DuplicationStep {
+    match classify_capture_error(hresult) {
+        CaptureFailure::DeviceLost => DuplicationStep::DeviceLost,
+        CaptureFailure::NotAvailable => DuplicationStep::Next(CaptureSkip::NotAvailable(hresult)),
+        CaptureFailure::Transient => DuplicationStep::Retry(recreate_delay(failures)),
+    }
+}
+
+/// The first wait before another try at a new duplication; each failure in a row doubles it, up
+/// to [`MAX_RECREATE_DELAY`].
+pub const FIRST_RECREATE_DELAY: Duration = Duration::from_millis(50);
+pub const MAX_RECREATE_DELAY: Duration = Duration::from_secs(1);
+
+pub fn recreate_delay(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(16);
+    FIRST_RECREATE_DELAY
+        .saturating_mul(1 << doublings)
+        .min(MAX_RECREATE_DELAY)
+}
+
+/// How long a capture thread waits before it takes the next frame, `since_last_ns` after it
+/// delivered one, for a minimum interval of `min_interval_ns` (0: none). Frames that came
+/// meanwhile are not lost: Desktop Duplication accumulates them into its next one.
+pub fn wait_before_next(since_last_ns: Option<u64>, min_interval_ns: u64) -> u64 {
+    since_last_ns.map_or(0, |since| min_interval_ns.saturating_sub(since))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const E_FAIL: u32 = 0x8000_4005;
+    const E_ACCESSDENIED: u32 = 0x8007_0005;
+    const E_NOTIMPL: u32 = 0x8000_4001;
+    const DXGI_ERROR_UNSUPPORTED: u32 = 0x887A_0004;
+    const DXGI_ERROR_ACCESS_LOST: u32 = 0x887A_0026;
+    const DXGI_ERROR_NOT_CURRENTLY_AVAILABLE: u32 = 0x887A_0022;
+    const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
+    const DXGI_ERROR_INVALID_CALL: u32 = 0x887A_0001;
+
+    #[test]
+    fn the_order_starts_with_wgc_and_a_choice_leaves_the_others_out() {
+        use CaptureMethod::{DesktopDuplication, Wgc};
+        assert_eq!(order(CaptureChoice::Auto), vec![Wgc, DesktopDuplication]);
+        assert_eq!(order(CaptureChoice::Wgc), vec![Wgc]);
+        assert_eq!(
+            order(CaptureChoice::DesktopDuplication),
+            vec![DesktopDuplication]
+        );
+        assert!(window_allowed(CaptureChoice::Auto));
+        assert!(window_allowed(CaptureChoice::Wgc));
+        assert!(!window_allowed(CaptureChoice::DesktopDuplication));
+    }
+
+    #[test]
+    fn capture_errors_are_told_apart() {
+        use CaptureFailure::{DeviceLost, NotAvailable, Transient};
+        for code in [E_NOTIMPL, 0x8000_4002, 0x8004_0154, DXGI_ERROR_UNSUPPORTED] {
+            assert_eq!(classify_capture_error(code), NotAvailable, "{code:#x}");
+        }
+        for code in [DXGI_ERROR_DEVICE_REMOVED, 0x887A_0006, 0x887A_0007] {
+            assert_eq!(classify_capture_error(code), DeviceLost, "{code:#x}");
+        }
+        for code in [
+            E_FAIL,
+            E_ACCESSDENIED,
+            DXGI_ERROR_ACCESS_LOST,
+            DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+            0xDEAD_BEEF,
+        ] {
+            assert_eq!(classify_capture_error(code), Transient, "{code:#x}");
+        }
+        assert_eq!(skip_for(E_NOTIMPL), CaptureSkip::NotAvailable(E_NOTIMPL));
+        assert_eq!(skip_for(E_FAIL), CaptureSkip::Failed(E_FAIL));
+    }
+
+    #[test]
+    fn a_wgc_failure_moves_a_display_on_unless_the_device_is_lost() {
+        use CaptureMethod::{DesktopDuplication, Wgc};
+        // Any failure, a transient one too, and no frames at all: the next method.
+        for skip in [
+            CaptureSkip::NotSupported,
+            CaptureSkip::NotAvailable(E_NOTIMPL),
+            CaptureSkip::Failed(E_FAIL),
+            CaptureSkip::NoFrames,
+        ] {
+            assert_eq!(
+                after_failure(Wgc, skip, CaptureChoice::Auto),
+                AfterFailure::Next(skip)
+            );
+            // With WGC forced there is nothing after it.
+            assert_eq!(
+                after_failure(Wgc, skip, CaptureChoice::Wgc),
+                AfterFailure::Stop(skip)
+            );
+        }
+        // A lost device is never answered with another method.
+        assert_eq!(
+            after_failure(
+                Wgc,
+                CaptureSkip::Failed(DXGI_ERROR_DEVICE_REMOVED),
+                CaptureChoice::Auto
+            ),
+            AfterFailure::DeviceLost
+        );
+        // A method the choice left out goes on to the first it allows.
+        assert_eq!(
+            after_failure(Wgc, CaptureSkip::Forced, CaptureChoice::DesktopDuplication),
+            AfterFailure::Next(CaptureSkip::Forced)
+        );
+        // Desktop Duplication is the last method.
+        assert_eq!(
+            after_failure(
+                DesktopDuplication,
+                CaptureSkip::OtherAdapter,
+                CaptureChoice::Auto
+            ),
+            AfterFailure::Stop(CaptureSkip::OtherAdapter)
+        );
+    }
+
+    #[test]
+    fn wgc_has_two_seconds_to_deliver_its_first_frame() {
+        assert_eq!(first_frame(true, 0), FirstFrame::Arrived);
+        assert_eq!(
+            first_frame(true, 10 * WGC_FIRST_FRAME_NS),
+            FirstFrame::Arrived
+        );
+        assert_eq!(first_frame(false, 0), FirstFrame::Wait(WGC_FIRST_FRAME_NS));
+        assert_eq!(
+            first_frame(false, 500_000_000),
+            FirstFrame::Wait(WGC_FIRST_FRAME_NS - 500_000_000)
+        );
+        assert_eq!(first_frame(false, WGC_FIRST_FRAME_NS), FirstFrame::NoFrames);
+    }
+
+    #[test]
+    fn acquire_errors_wait_recreate_or_report_a_lost_device() {
+        assert_eq!(
+            after_acquire(DXGI_ERROR_WAIT_TIMEOUT),
+            DuplicationStep::NoNewFrame
+        );
+        for code in [DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, E_FAIL] {
+            assert_eq!(after_acquire(code), DuplicationStep::Recreate, "{code:#x}");
+        }
+        assert_eq!(
+            after_acquire(DXGI_ERROR_DEVICE_REMOVED),
+            DuplicationStep::DeviceLost
+        );
+        // A desktop image this capture cannot use.
+        assert_eq!(
+            after_acquire(DXGI_ERROR_UNSUPPORTED),
+            DuplicationStep::Next(CaptureSkip::NotAvailable(DXGI_ERROR_UNSUPPORTED))
+        );
+    }
+
+    #[test]
+    fn a_recreate_that_fails_for_a_while_keeps_trying_with_a_growing_wait() {
+        // The secure desktop: access denied for as long as it is up.
+        assert_eq!(
+            after_recreate(E_ACCESSDENIED, 1),
+            DuplicationStep::Retry(Duration::from_millis(50))
+        );
+        assert_eq!(
+            after_recreate(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, 2),
+            DuplicationStep::Retry(Duration::from_millis(100))
+        );
+        assert_eq!(
+            after_recreate(E_ACCESSDENIED, 100),
+            DuplicationStep::Retry(MAX_RECREATE_DELAY)
+        );
+        assert_eq!(recreate_delay(0), FIRST_RECREATE_DELAY);
+        assert_eq!(recreate_delay(u32::MAX), MAX_RECREATE_DELAY);
+        // "Cannot" moves on; a lost device waits for the rebuild.
+        assert_eq!(
+            after_recreate(DXGI_ERROR_UNSUPPORTED, 1),
+            DuplicationStep::Next(CaptureSkip::NotAvailable(DXGI_ERROR_UNSUPPORTED))
+        );
+        assert_eq!(
+            after_recreate(DXGI_ERROR_DEVICE_REMOVED, 1),
+            DuplicationStep::DeviceLost
+        );
+    }
+
+    #[test]
+    fn a_thread_waits_out_the_minimum_interval() {
+        assert_eq!(wait_before_next(None, 16_000_000), 0);
+        assert_eq!(wait_before_next(Some(4_000_000), 16_000_000), 12_000_000);
+        assert_eq!(wait_before_next(Some(20_000_000), 16_000_000), 0);
+        assert_eq!(wait_before_next(Some(0), 0), 0);
+    }
+
+    #[test]
+    fn what_is_in_effect_reads_as_one_line() {
+        let mut e = CaptureInEffect::new(CaptureMethod::Wgc);
+        assert!(!e.fell_back());
+        assert_eq!(e.describe(), "Windows.Graphics.Capture");
+        e.method = CaptureMethod::DesktopDuplication;
+        e.passed_over.push(PassedOver {
+            method: CaptureMethod::Wgc,
+            skip: CaptureSkip::Failed(E_FAIL),
+        });
+        assert!(e.fell_back());
+        assert_eq!(
+            e.describe(),
+            "Desktop Duplication; Windows.Graphics.Capture: failed (0x80004005)"
+        );
+        assert_eq!(CaptureSkip::NoFrames.reason(), "delivered no frame in 2 s");
+    }
+}

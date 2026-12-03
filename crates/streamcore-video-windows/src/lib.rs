@@ -18,7 +18,8 @@
 //!   the executor (3.5, 4.2);
 //! - `win::capture::WgcCapture`: `CaptureBackend` over Windows Graphics Capture on the encoder's
 //!   adapter, for a display, a region of one, or one window (`CaptureTarget::Window`, named by
-//!   the native window id of [`window`]);
+//!   the native window id of [`window`]); a display WGC cannot capture moves to DXGI Desktop
+//!   Duplication on a thread of its own (`win::fallback`, by the rules of [`capture_fallback`]);
 //! - `win::convert::VpConverter`: `Converter`, BGRA -> NV12 at the target size with
 //!   `ID3D11VideoProcessor`, fenced with an `ID3D11Fence`;
 //! - `win::encoder::MfEncoderFactory`: `EncoderFactory` and `StreamEncoder` over the Media
@@ -37,16 +38,19 @@
 //!
 //! The portable modules (statistics, the trace recorder, slot ids, the MFT bookkeeping, H.264
 //! helpers, the converter's crop maths, window capture's id and size rules, the power-throttling
-//! masks, the frame-counter barcode, the adapter policy, the software encoder's rules and the
-//! report model) build and are tested on every platform.
+//! masks, the frame-counter barcode, the adapter policy, the software encoder's rules, the
+//! capture fallback's rules, the pointer drawing and the report model) build and are tested on
+//! every platform.
 
 pub mod barcode;
+pub mod capture_fallback;
 pub mod cli;
 pub mod clock;
 pub mod geometry;
 pub mod h264;
 pub mod mft;
 pub mod model;
+pub mod pointer;
 pub mod policy;
 pub mod slots;
 pub mod software;
