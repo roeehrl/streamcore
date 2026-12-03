@@ -23,8 +23,9 @@ pub enum CaptureMethod {
     Wgc,
     /// DXGI Desktop Duplication: a display, on the adapter that drives it, on a thread of its own.
     DesktopDuplication,
-    /// GDI `BitBlt` from the screen into memory, polled at the stream's frame interval and
-    /// uploaded: a display, on any driver, on a thread of its own. Every frame costs the CPU.
+    /// GDI `BitBlt` from the screen into memory, polled at the stream's frame interval (about 30
+    /// times a second while it has none) and uploaded: a display, on any driver, on a thread of
+    /// its own. Every frame costs the CPU.
     Gdi,
 }
 
@@ -407,13 +408,19 @@ pub fn wait_before_next(since_last_ns: Option<u64>, interval_ns: u64) -> u64 {
     since_last_ns.map_or(0, |since| interval_ns.saturating_sub(since))
 }
 
+/// The interval GDI looks at the screen at while the stream sets none: about 30 times a second
+/// (or the display's refresh interval, if that is longer). Each look is a copy of the whole
+/// screen, a pass over every pixel, a compare and an upload, all on the CPU, so the refresh rate
+/// (60 Hz and up) would cost more than a basic capture is worth.
+pub const GDI_IDLE_POLL_NS: u64 = 33_333_333;
+
 /// The interval GDI looks at the screen at: the stream's frame interval (its minimum interval),
-/// else the display's refresh interval, else 60 times a second. GDI has no event for a change,
-/// so it polls, and delivers a frame only when the copy differs from the last one.
+/// else [`GDI_IDLE_POLL_NS`]. GDI has no event for a change, so it polls, and delivers a frame
+/// only when the copy differs from the last one.
 pub fn gdi_poll_interval_ns(min_interval_ns: u64, refresh_ns: Option<u64>) -> u64 {
     match (min_interval_ns, refresh_ns) {
-        (0, Some(refresh)) if refresh > 0 => refresh,
-        (0, _) => 16_666_667,
+        (0, Some(refresh)) => refresh.max(GDI_IDLE_POLL_NS),
+        (0, None) => GDI_IDLE_POLL_NS,
         (min, _) => min,
     }
 }
@@ -550,9 +557,13 @@ mod tests {
             gdi_poll_interval_ns(33_333_333, Some(16_666_667)),
             33_333_333
         );
-        assert_eq!(gdi_poll_interval_ns(0, Some(6_944_444)), 6_944_444);
-        assert_eq!(gdi_poll_interval_ns(0, None), 16_666_667);
-        assert_eq!(gdi_poll_interval_ns(0, Some(0)), 16_666_667);
+        assert_eq!(gdi_poll_interval_ns(8_333_333, None), 8_333_333);
+        // No stream interval: about 30 a second, not the refresh rate.
+        assert_eq!(gdi_poll_interval_ns(0, Some(6_944_444)), GDI_IDLE_POLL_NS);
+        assert_eq!(gdi_poll_interval_ns(0, Some(16_666_667)), GDI_IDLE_POLL_NS);
+        assert_eq!(gdi_poll_interval_ns(0, None), GDI_IDLE_POLL_NS);
+        assert_eq!(gdi_poll_interval_ns(0, Some(0)), GDI_IDLE_POLL_NS);
+        assert_eq!(gdi_poll_interval_ns(0, Some(50_000_000)), 50_000_000);
         // Each look is timed from the last, not from the last frame delivered.
         assert_eq!(wait_before_next(Some(10_000_000), 33_333_333), 23_333_333);
     }

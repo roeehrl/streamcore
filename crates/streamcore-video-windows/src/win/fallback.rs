@@ -31,7 +31,7 @@
 //! keeps the last picture and is looked at again once a second until it is upright.
 //!
 //! **GDI** (`sys::gdi`) has no event for a change: the thread copies the screen once every frame
-//! interval of the stream (the display's refresh interval while the stream has none), with the
+//! interval of the stream (about 30 times a second while the stream has none), with the
 //! pointer drawn in by Windows when the capture shows it, makes the copy opaque, and delivers it
 //! only when it differs from the last one, uploaded into a pool texture. A display that moved or
 //! changed size is copied from its new rectangle; one whose monitor is gone ends the capture with
