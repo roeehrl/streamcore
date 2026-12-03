@@ -7,7 +7,15 @@
 //! cargo run -p streamcore-input-windows --example placement -- --elevated
 //! cargo run -p streamcore-input-windows --example placement -- --serve-window "<title>" --seconds 120
 //! cargo run -p streamcore-input-windows --example placement -- --elevated-target "<title>" --out elevated.txt
+//! cargo run -p streamcore-input-windows --example placement -- --serve-legacy "<title>" --seconds 300 --switch-after 60
 //! ```
+//!
+//! `--serve-legacy <title> [--seconds N] [--switch-after S]` opens an imitation legacy app and
+//! keeps it responsive for N seconds (300 by default), for checking a host against it: a
+//! taskbar window titled `<title>` with no area, owning a form ("<title> form 1") that shows the
+//! app. Minimized from its taskbar button, it hides the form as such an app does. With
+//! `--switch-after S`, after S seconds it shows a second, larger form ("<title> form 2") and
+//! closes the first, as an app that changes forms. It prints each window's id.
 //!
 //! It starts a second copy of itself, which opens test windows of its own: a resizable window,
 //! shown maximized, and a fixed-size one (no sizing border). Then it restores, minimizes,
@@ -95,12 +103,12 @@ mod placement {
     };
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetLastActivePopup,
-        IsHungAppWindow, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SHOW_WINDOW_CMD, SW_HIDE,
-        SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
-        ShowWindow, ShowWindowAsync, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
-        WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED,
-        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
+        GetLastActivePopup, IsHungAppWindow, MSG, PM_REMOVE, PeekMessageW, RegisterClassW,
+        SHOW_WINDOW_CMD, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED,
+        SW_SHOWNOACTIVATE, SW_SHOWNORMAL, ShowWindow, ShowWindowAsync, TranslateMessage,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        WS_MINIMIZEBOX, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
     };
     use windows::core::{HSTRING, PCWSTR, w};
 
@@ -996,6 +1004,61 @@ mod placement {
         }
     }
 
+    /// `--serve-legacy`: an imitation legacy app, responsive for `seconds`, that changes forms
+    /// after `switch` seconds when given.
+    fn serve_legacy(title: &str, seconds: u64, switch: Option<u64>) -> i32 {
+        register_class();
+        let id = |window: HWND| window.0 as usize;
+        let Some(entry) = open_window_ex(
+            title,
+            Default::default(),
+            WS_POPUP,
+            SW_SHOWNORMAL,
+            None,
+            (0, 0),
+        ) else {
+            println!("could not open {title:?}");
+            return 1;
+        };
+        let Some(first) = open_window_ex(
+            &format!("{title} form 1"),
+            Default::default(),
+            WS_OVERLAPPEDWINDOW,
+            SW_SHOWNORMAL,
+            Some(entry),
+            (800, 560),
+        ) else {
+            println!("could not open its form");
+            return 1;
+        };
+        println!(
+            "serving {title:?} for {seconds} s: taskbar window {:#x} (no area), form 1 {:#x}",
+            id(entry),
+            id(first)
+        );
+        let Some(after) = switch.filter(|after| *after < seconds) else {
+            pump_for(Duration::from_secs(seconds));
+            return 0;
+        };
+        pump_for(Duration::from_secs(after));
+        let Some(second) = open_window_ex(
+            &format!("{title} form 2"),
+            Default::default(),
+            WS_OVERLAPPEDWINDOW,
+            SW_SHOWNORMAL,
+            Some(entry),
+            (1000, 680),
+        ) else {
+            println!("could not open form 2");
+            return 1;
+        };
+        // SAFETY: `first` is a live window of this thread.
+        let _ = unsafe { DestroyWindow(first) };
+        println!("form 2 {:#x} shown, form 1 closed", id(second));
+        pump_for(Duration::from_secs(seconds - after));
+        0
+    }
+
     /// `--elevated-target`: checks that another process's elevated window is refused.
     fn elevated_target(out: &Out, title: &str) {
         let elevated = is_elevated();
@@ -1113,6 +1176,13 @@ mod placement {
                 .unwrap_or(60);
             child(tag, seconds, hung);
             return 0;
+        }
+        if let Some(title) = value("--serve-legacy") {
+            let seconds = value("--seconds")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(300);
+            let switch = value("--switch-after").and_then(|s| s.parse().ok());
+            return serve_legacy(title, seconds, switch);
         }
         if let Some(title) = value("--serve-window") {
             let seconds = value("--seconds")
