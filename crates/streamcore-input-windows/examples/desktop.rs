@@ -223,7 +223,7 @@ mod show {
         out.line(&format!(
             "activate {index} ({:?}): {agreed}; in the foreground afterwards: {}",
             app.title,
-            now.is_some_and(|front| front.entry == app.window || front.window == app.content)
+            now.is_some_and(|front| front.entry == Some(app.window) || front.window == app.content)
         ));
     }
 
