@@ -2,7 +2,8 @@
 # Builds the Android video client library and harness app (android/, Gradle): first the
 # native library and Kotlin bindings (scripts/build-streamcore-video-android.sh, all three
 # ABIs; skip with STREAMCORE_VIDEO_ANDROID_SKIP_CORE=1 when target/streamcore-video-android
-# is current), then `./gradlew assembleDebug`, which also compiles the generated Kotlin.
+# is current), then `./gradlew assembleDebug testDebugUnitTest`, which also compiles the generated
+# Kotlin and runs the JVM unit tests of the pure Kotlin (parameter set parsing).
 # Output: android/harness/build/outputs/apk/debug/harness-debug.apk.
 #
 # Needs JDK 17 (JAVA_HOME, else Homebrew's openjdk@17) and the Android SDK (ANDROID_HOME,
@@ -29,7 +30,7 @@ export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/s
 if [[ "${STREAMCORE_VIDEO_ANDROID_SKIP_CORE:-0}" != 1 ]]; then
     bash scripts/build-streamcore-video-android.sh arm64-v8a armeabi-v7a x86_64
 fi
-(cd android && ./gradlew --no-daemon assembleDebug)
+(cd android && ./gradlew --no-daemon assembleDebug testDebugUnitTest)
 APK=android/harness/build/outputs/apk/debug/harness-debug.apk
 [[ -f "$APK" ]] || { echo "error: no $APK" >&2; exit 1; }
 echo "Android video harness ready: $APK ($(wc -c <"$APK" | tr -d ' ') bytes)"
