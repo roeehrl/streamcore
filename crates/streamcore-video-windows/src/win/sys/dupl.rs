@@ -15,9 +15,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_MODE_ROTATION_UNSPECIFIED,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_NOT_FOUND, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-    DXGI_OUTDUPL_POINTER_SHAPE_INFO, IDXGIOutput, IDXGIOutput1, IDXGIOutput5,
-    IDXGIOutputDuplication, IDXGIResource,
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO, IDXGIOutput, IDXGIOutput1,
+    IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::core::{Error, Interface};
 
@@ -51,7 +51,8 @@ pub struct PointerPlace {
 /// One acquired frame. Its texture is the duplication's own: copy it before `release`.
 pub struct Frame {
     pub texture: ID3D11Texture2D,
-    /// The desktop image changed since the last frame (not only the pointer).
+    /// The desktop image changed since the last frame (not only the pointer). The texture is the
+    /// duplication's desktop image either way.
     pub new_image: bool,
     /// When the image was presented, on the QPC clock in ns; `None` when it did not change.
     pub present_ns: Option<u64>,
@@ -131,8 +132,9 @@ impl Duplication {
 
     /// The next frame, waiting up to `timeout_ms`; `Ok(None)` when none came in that time. The
     /// previous frame is released first. An error is the `HRESULT`: `DXGI_ERROR_ACCESS_LOST`
-    /// when the duplication must be made again, `DXGI_ERROR_UNSUPPORTED` for an image that is
-    /// not BGRA of the duplication's size.
+    /// when the duplication must be made again (also for an image of another size than the
+    /// duplication's, which a new duplication takes on), `DXGI_ERROR_UNSUPPORTED` for an image
+    /// that is not BGRA (which a new duplication would not change).
     pub fn acquire(&mut self, timeout_ms: u32) -> Result<Option<Frame>, u32> {
         self.release();
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -154,17 +156,20 @@ impl Duplication {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: valid texture; `desc` is a valid out pointer.
         unsafe { texture.GetDesc(&mut desc) };
-        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || (desc.Width, desc.Height) != self.size {
+        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
             return Err(DXGI_ERROR_UNSUPPORTED.0 as u32);
+        }
+        if (desc.Width, desc.Height) != self.size {
+            return Err(DXGI_ERROR_ACCESS_LOST.0 as u32);
         }
         let shape = (info.PointerShapeBufferSize > 0)
             .then(|| self.pointer_shape(info.PointerShapeBufferSize))
             .flatten();
-        let new_image = info.LastPresentTime != 0;
+        let new_image = info.LastPresentTime != 0 || info.AccumulatedFrames > 0;
         Ok(Some(Frame {
             texture,
             new_image,
-            present_ns: new_image.then(|| qpc_ticks_to_ns(info.LastPresentTime)),
+            present_ns: (info.LastPresentTime != 0).then(|| qpc_ticks_to_ns(info.LastPresentTime)),
             pointer: (info.LastMouseUpdateTime != 0).then_some(PointerPlace {
                 at: (
                     info.PointerPosition.Position.x,
