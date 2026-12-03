@@ -110,7 +110,9 @@ static TUNING: Mutex<TransportTuning> = Mutex::new(TransportTuning {
 });
 
 /// Replaces the process's transport tuning. Listeners and dials started later,
-/// and channels created later, use it; existing ones keep theirs.
+/// and channels created later, use it; existing ones keep theirs, except that a
+/// QUIC rebind makes its new socket with the `peer_to_peer` in effect at the
+/// rebind. Set it once at startup.
 #[uniffi::export]
 pub fn set_transport_tuning(tuning: TransportTuning) {
     if let Ok(mut current) = TUNING.lock() {

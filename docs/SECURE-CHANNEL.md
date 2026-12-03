@@ -152,6 +152,11 @@ over peer-to-peer Wi-Fi (AWDL) with no access point. It is off by default. The h
 listens on `[::]` (which takes IPv4 too), and the application's own discovery
 includes peer-to-peer (`kDNSServiceFlagsIncludeP2P` when registering and browsing);
 StreamCore does no discovery itself.
+The flag is read when each socket is made: a listener, an accepted socket or a dial
+follows the tuning in effect then, and a QUIC rebind follows the process's tuning at
+the rebind, not the one its session started with. Set it once at startup, before the
+first listener or dial, as with the rest of `TransportTuning`; changing it while
+sessions run gives them a mix of sockets with and without the option.
 
 ## Evidence and remaining gates
 
