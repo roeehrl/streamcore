@@ -128,6 +128,13 @@ fn monitor_rect(hmonitor: HMONITOR) -> Option<[i32; 4]> {
     ok.as_bool().then_some([r.left, r.top, r.right, r.bottom])
 }
 
+/// The rectangle of the monitor `hmonitor` (an `OutputDesc::hmonitor`) now, as
+/// `[left, top, right, bottom]` in physical desktop pixels; `None` for a monitor that is gone.
+pub fn monitor_rect_now(hmonitor: usize) -> Option<[i32; 4]> {
+    let _physical = PhysicalPixels::new();
+    monitor_rect(HMONITOR(hmonitor as *mut c_void))
+}
+
 fn monitor_dpi(hmonitor: HMONITOR) -> Option<u32> {
     let (mut x, mut y) = (0u32, 0u32);
     // SAFETY: valid out pointers; a stale handle returns an error.

@@ -186,7 +186,8 @@ impl TexturePool {
         Some(texture)
     }
 
-    fn give(&self, texture: ID3D11Texture2D) {
+    /// Puts back a texture taken and not delivered (or released with its surface).
+    pub fn give(&self, texture: ID3D11Texture2D) {
         self.free
             .lock()
             .unwrap_or_else(|p| p.into_inner())
