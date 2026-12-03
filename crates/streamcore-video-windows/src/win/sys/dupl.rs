@@ -9,6 +9,7 @@
 use super::com::qpc_ticks_to_ns;
 use super::d3d::{Gpu, PhysicalPixels};
 use crate::pointer::PointerShape;
+use std::sync::atomic::{AtomicU32, Ordering};
 use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_IDENTITY,
@@ -20,6 +21,35 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::core::{Error, Interface};
+
+/// `--fail-dxgi`: the `HRESULT` every duplication made fails with (0: none), and how many more
+/// fail (`u32::MAX`: every one).
+static FAIL_CODE: AtomicU32 = AtomicU32::new(0);
+static FAIL_LEFT: AtomicU32 = AtomicU32::new(0);
+
+/// Test hook (the bench's `--fail-dxgi`): the next `count` duplications (`None`: all of them,
+/// also the ones made again after `DXGI_ERROR_ACCESS_LOST`) fail with `code` instead of being
+/// made, so the move to GDI, and the return from it, can be exercised where duplication works.
+pub fn fail_duplication(code: u32, count: Option<u32>) {
+    FAIL_LEFT.store(count.unwrap_or(u32::MAX), Ordering::Relaxed);
+    FAIL_CODE.store(code, Ordering::Relaxed);
+}
+
+/// The failure injected into this duplication, if any (one used up).
+fn injected_failure() -> Option<u32> {
+    let code = FAIL_CODE.load(Ordering::Relaxed);
+    if code == 0 {
+        return None;
+    }
+    FAIL_LEFT
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| match left {
+            0 => None,
+            u32::MAX => Some(u32::MAX),
+            n => Some(n - 1),
+        })
+        .ok()
+        .map(|_| code)
+}
 
 /// Why an output could not be duplicated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +123,9 @@ impl Duplication {
     /// (`DuplicateOutput1`, which converts another desktop format such as an HDR desktop's), or
     /// with `DuplicateOutput` where that is not available.
     pub fn open(gpu: &Gpu, hmonitor: usize) -> Result<Self, OpenError> {
+        if let Some(code) = injected_failure() {
+            return Err(OpenError::Code(code));
+        }
         // Duplication of a scaled display needs a per-monitor-aware caller; this thread is one
         // while the duplication is made.
         let _physical = PhysicalPixels::new();
