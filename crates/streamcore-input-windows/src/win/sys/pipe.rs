@@ -1,22 +1,25 @@
 //! Named-pipe security for [`crate::ipc`]: the current user's SID, a security descriptor from
-//! SDDL, creating a tokio pipe server with it, and the user a pipe's server process runs as.
+//! SDDL, creating a tokio pipe server with it, the owner of a pipe, the user a pipe's server
+//! process runs as, and the user a pipe's client is.
 
 use std::ffi::{OsStr, c_void};
 use std::io;
 use std::os::windows::io::RawHandle;
 
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_KERNEL_OBJECT,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-    TokenUser,
+    GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, RevertToSelf,
+    SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
-use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, ImpersonateNamedPipeClient};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::core::{HSTRING, PWSTR};
 
@@ -57,9 +60,14 @@ fn token_user(token: &Owned) -> io::Result<String> {
     // SAFETY: the call filled the buffer with a TOKEN_USER at its start (aligned, see above),
     // whose SID pointer points into the same buffer, alive until this function returns.
     let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    sid_string(user.User.Sid)
+}
+
+/// A SID as a string ("S-1-5-21-..."). `sid` must point to a valid SID for the call.
+fn sid_string(sid: PSID) -> io::Result<String> {
     let mut text = PWSTR::null();
-    // SAFETY: the SID is valid (see above); the call allocates the string, freed below.
-    unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text) }.map_err(io_error)?;
+    // SAFETY: the caller passes a valid SID; the call allocates the string, freed below.
+    unsafe { ConvertSidToStringSidW(sid, &mut text) }.map_err(io_error)?;
     // SAFETY: the call returned a NUL-terminated string it allocated.
     let sid = unsafe { text.to_string() };
     // SAFETY: frees the string ConvertSidToStringSidW allocated, once.
@@ -100,6 +108,69 @@ pub fn server_process_id(pipe: RawHandle) -> io::Result<u32> {
     // u32 the call writes.
     unsafe { GetNamedPipeServerProcessId(HANDLE(pipe), &mut pid) }.map_err(io_error)?;
     Ok(pid)
+}
+
+/// The owner of the pipe `pipe` is an end of (either end), as a SID string: the owner the pipe's
+/// first instance was created with, which every later instance of the name shares. A process can
+/// make itself or a group in its token the owner, never another user.
+pub fn pipe_owner_sid(pipe: RawHandle) -> io::Result<String> {
+    let mut owner = PSID::default();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `pipe` is the caller's open pipe handle, borrowed for the call (both ends are
+    // opened with read access, which includes READ_CONTROL); `owner` and `descriptor` are live
+    // locals the call writes. The owner points into the descriptor, which the call allocates and
+    // which is freed below, after the last use of the owner.
+    let result = unsafe {
+        GetSecurityInfo(
+            HANDLE(pipe),
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            Some(&mut descriptor),
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(result.0 as i32));
+    }
+    let sid = if owner.is_invalid() {
+        Err(io::Error::other("the pipe has no owner"))
+    } else {
+        sid_string(owner)
+    };
+    // SAFETY: frees the descriptor GetSecurityInfo allocated, once; `owner` is not used after.
+    let _ = unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
+    sid
+}
+
+/// The user the client at the other end of the server end `pipe` is, as a SID string: the user of
+/// the token the client opened the pipe with, read by impersonating it on the calling thread for
+/// the moment it takes (`ImpersonateNamedPipeClient`, the token, `RevertToSelf`). Unlike a process
+/// ID, this cannot name another process later. Fails when the client allowed only anonymous
+/// impersonation, or is gone.
+///
+/// Should the calling thread fail to stop impersonating, the process is aborted: carrying on
+/// would run this process's code as the client.
+pub fn client_user_sid(pipe: RawHandle) -> io::Result<String> {
+    // SAFETY: `pipe` is the caller's server end of a connected pipe, borrowed for the call. A
+    // success makes the calling thread impersonate the client, undone below on every path.
+    unsafe { ImpersonateNamedPipeClient(HANDLE(pipe)) }.map_err(io_error)?;
+    let user = (|| {
+        let mut token = HANDLE::default();
+        // SAFETY: a pseudo handle to the calling thread, and `token` a live HANDLE the call
+        // writes, closed by `Owned`. "Open as self": the access check is made against this
+        // process's token, which an identification-level client token could not pass.
+        unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token) }
+            .map_err(io_error)?;
+        token_user(&Owned(token))
+    })();
+    // SAFETY: ends the impersonation started above; no arguments.
+    if unsafe { RevertToSelf() }.is_err() {
+        std::process::abort();
+    }
+    user
 }
 
 /// A security descriptor made from SDDL, freed when dropped.

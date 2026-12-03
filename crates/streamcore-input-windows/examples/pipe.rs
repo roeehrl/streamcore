@@ -1,6 +1,7 @@
-//! Checks `streamcore_input_windows::ipc` across two processes: a server only this user can open,
-//! a client in a second process that finds the server is its own user's and exchanges a message,
-//! and a second first instance of the same name refused:
+//! Checks `streamcore_input_windows::ipc` across two processes: a server only this user can open
+//! and that this user owns, a client in a second process that the server finds is its own user and
+//! that finds the server is its own user's, a message exchanged, and a second first instance of
+//! the same name refused:
 //!
 //! ```text
 //! cargo run -p streamcore-input-windows --features ipc --example pipe -- --out pipe.txt
@@ -162,7 +163,7 @@ mod pipe {
 
         let mut server = server;
         let exchange = async {
-            server.connect().await?;
+            ipc::connect_same_user(&server).await?;
             let mut hello = [0u8; 5];
             server.read_exact(&mut hello).await?;
             server.write_all(b"ok").await?;
@@ -170,7 +171,10 @@ mod pipe {
             Ok::<_, std::io::Error>(hello)
         };
         match timeout(LIMIT, exchange).await {
-            Ok(Ok(hello)) => out.check(&hello == b"hello", "the server reads the client's hello"),
+            Ok(Ok(hello)) => out.check(
+                &hello == b"hello",
+                "the server finds the client is its own user and reads its hello",
+            ),
             Ok(Err(error)) => out.check(false, &format!("the exchange: {error}")),
             Err(_) => out.check(false, "the exchange: timed out"),
         }
