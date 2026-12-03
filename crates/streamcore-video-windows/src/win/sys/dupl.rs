@@ -30,6 +30,11 @@ static FAIL_LEFT: AtomicU32 = AtomicU32::new(0);
 /// Test hook (the bench's `--fail-dxgi`): the next `count` duplications (`None`: all of them,
 /// also the ones made again after `DXGI_ERROR_ACCESS_LOST`) fail with `code` instead of being
 /// made, so the move to GDI, and the return from it, can be exercised where duplication works.
+///
+/// It is process-wide, unlike `WgcCapture::inject_wgc_failure`: it holds for every duplication
+/// this process makes from then on, of any capture, backend or display, and `count` is shared
+/// by all of them. Only the bench sets it, once, before anything is captured; a host never
+/// calls it.
 pub fn fail_duplication(code: u32, count: Option<u32>) {
     FAIL_LEFT.store(count.unwrap_or(u32::MAX), Ordering::Relaxed);
     FAIL_CODE.store(code, Ordering::Relaxed);

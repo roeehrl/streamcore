@@ -80,7 +80,8 @@ options:
                              then has WGC tried again after 15 s and take the display back)
   --fail-dxgi HRESULT[:N]    test: every Desktop Duplication made fails with HRESULT (hex) instead, or
                              the first N (a transient code such as 80070005 then has GDI stand in
-                             and Desktop Duplication come back after 15 s)
+                             and Desktop Duplication come back after 15 s). Process-wide: every
+                             duplication of the run counts, of any capture or display
   --json PATH                also write the report as JSON
 ";
 
@@ -167,7 +168,8 @@ pub struct Options {
     /// `--fail-wgc`: the failure injected into WGC.
     pub fail_wgc: Option<InjectedWgcFailure>,
     /// `--fail-dxgi`: the `HRESULT` injected into Desktop Duplication, and how many duplications
-    /// it applies to (`None`: all).
+    /// it applies to (`None`: all), counted across the whole process
+    /// (`sys::dupl::fail_duplication`).
     pub fail_dxgi: Option<(u32, Option<u32>)>,
     pub json: Option<String>,
 }
