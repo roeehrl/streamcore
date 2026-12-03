@@ -152,6 +152,9 @@ pub struct AppWindow {
     /// [`restore_window`], before streaming or placing it. For such an app
     /// [`ForegroundApp::window`] is usually this window and [`ForegroundApp::entry`] is
     /// `Some(window)`.
+    ///
+    /// It had an area when the list was taken; read its [`window_bounds`] for where it is now,
+    /// which may be nowhere (see there).
     pub content: WindowId,
 }
 
@@ -1070,6 +1073,14 @@ pub fn listed_entry(window: WindowId) -> Option<WindowId> {
 /// what is reported.
 ///
 /// Icons are not read here.
+///
+/// **A snapshot.** Each window is tested once, as the list is taken, and the area test is on
+/// the outer rectangle (`GetWindowRect`), not on the frame DWM draws. So a listed window's
+/// content can have no area by the time a host reads its [`window_bounds`]: a window being
+/// shown, closed or laid out (a system prompt such as "Windows Security" has been listed and
+/// then read with an empty frame and client area). The list keeps such a window, since it is
+/// one the user can switch to; its bounds then have no [`target`](WindowBounds::target), and a
+/// host waits for one before it streams the window or maps input onto it.
 #[cfg(windows)]
 pub fn running_apps() -> Vec<AppWindow> {
     let shell = sys::desktop::shell_window();
@@ -1288,6 +1299,13 @@ pub fn activate(window: WindowId) -> bool {
 /// Windows refuses v2 (1607). Where it refuses both, nothing is changed and the client area is
 /// in the calling thread's own units: physical pixels if the host process is per-monitor aware,
 /// otherwise scaled ones on a scaled display. The frame is right in every case.
+///
+/// **A window with no area.** The frame (and with it the client area) is empty for a window
+/// that has no area now, as DWM draws it: one being shown, closed or laid out, even one that
+/// [`running_apps`] listed a moment before (see there; a system prompt has been seen doing
+/// this). That is what is there, not an error, so it is reported as it is:
+/// [`WindowBounds::target`] is then `None`, and a host waits for a frame with an area before
+/// it streams the window or maps input onto it.
 ///
 /// `None` for a window that has closed, and for one the compositor does not draw.
 #[cfg(windows)]
@@ -2661,10 +2679,19 @@ mod tests {
         fn window_bounds_of_listed_windows() {
             for app in running_apps() {
                 let bounds = window_bounds(app.content);
-                println!("  {:?} {bounds:?}", app.title);
+                // The outer rectangle too, to tell a window that has no area now from one
+                // that has one but no frame DWM draws.
+                let outer = sys::desktop::window_rect(app.content);
+                println!("  {:?} {bounds:?} outer {outer:?}", app.title);
                 if let Some(bounds) = bounds.filter(|b| !b.minimized) {
-                    assert!(bounds.frame.is_valid(), "{:?}", app.title);
                     assert_eq!(bounds.client.clipped_to(&bounds.frame), bounds.client);
+                    // A listed window may have no area by now (see running_apps): it is
+                    // reported as it is, with no target and nothing in it.
+                    if !bounds.frame.is_valid() {
+                        println!("    no area now: {:?}", app.title);
+                        assert_eq!(bounds.target(), None, "{:?}", app.title);
+                        assert!(!bounds.client.is_valid(), "{:?}", app.title);
+                    }
                 }
             }
             assert_eq!(window_bounds(WindowId(0)), None);
