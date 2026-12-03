@@ -9,4 +9,6 @@ pub mod desktop;
 pub mod input;
 pub mod key_names;
 pub mod layout;
+#[cfg(feature = "ipc")]
+pub mod pipe;
 pub mod pointer;

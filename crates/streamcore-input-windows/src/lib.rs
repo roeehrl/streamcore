@@ -48,6 +48,10 @@
 //! they go to: each key's name as Windows shows it ("Strg" for Ctrl on a German layout) and the
 //! characters keys type with AltGr.
 //!
+//! **Local IPC.** With the `ipc` feature, [`ipc`] makes a named-pipe server only the current user
+//! can open and checks that a pipe's server is the current user's, for a host's single-instance
+//! pipe.
+//!
 //! **Desktop state.** [`desktop`] reads what a host reports beside the stream and acts on: the
 //! focused window's keyboard layout, the foreground app, the windows a switcher would list,
 //! bringing one to the foreground, where a window is (the [`TargetRect`] for a stream of that
@@ -61,6 +65,7 @@
 pub mod desktop;
 pub mod geometry;
 pub mod ink;
+pub mod ipc;
 pub mod key_labels;
 pub mod keys;
 pub mod layout;
