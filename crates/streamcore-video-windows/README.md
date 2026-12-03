@@ -1,20 +1,21 @@
 # streamcore-video-windows
 
 The Windows backend for `streamcore-video`: Windows.Graphics.Capture on the chosen adapter,
-an `ID3D11VideoProcessor` for BGRA→NV12 scaling and conversion, and a Media Foundation
+with DXGI Desktop Duplication as the fallback for a display WGC cannot capture, an
+`ID3D11VideoProcessor` for BGRA→NV12 scaling and conversion, and a Media Foundation
 hardware H.264 encoder, with Microsoft's software H.264 encoder as the last fallback where no
 hardware encoder works. It compiles only on Windows (`cfg(windows)`), behind two features that
 are both off by default:
 
 | Feature | Builds |
 |---|---|
-| `backends` | The backends a host streams with: `win::capture`, `win::convert`, `win::encoder`, `win::queue`, `win::surfaces`, `win::probe` and the safe wrappers in `win::sys`. No binary, no command line. |
+| `backends` | The backends a host streams with: `win::capture` (with `win::fallback`), `win::convert`, `win::encoder`, `win::queue`, `win::surfaces`, `win::probe` and the safe wrappers in `win::sys`. No binary, no command line. |
 | `bench` | `backends`, and the measurement pieces: `win::bench`, `win::report`, `win::diag` and the `streamcore-video-windows-bench` binary driven by `scripts/run-video-windows-bench.sh`. |
 
 A host depends on the crate with `features = ["backends"]`. Without either feature only the
 portable modules build (statistics, the trace recorder, H.264 helpers, the adapter policy, the
-software encoder's rules, the bench's command-line parser and report model), which is what the
-tests on other platforms cover.
+software encoder's rules, the capture fallback's rules and the pointer drawing, the bench's
+command-line parser and report model), which is what the tests on other platforms cover.
 
 **The encoder's inputs before its first output.** `MfEncoderFactory::new` takes this figure, and
 the stream's permit target follows from it (`win::encoder::plan_permits`). A host reads it with
@@ -132,6 +133,64 @@ encoder exists. `win::probe::run` is the bench's full probe, which also times th
     hardware create fail with that code (in the first N rounds), to exercise the classification,
     the retry and the stopgap on a PC whose hardware encoder works. `report` prints each
     adapter's create order.
+- **Desktop Duplication when WGC cannot capture a display.** A display is captured with WGC
+  first. It moves to DXGI Desktop Duplication (`IDXGIOutputDuplication`), on a thread of its
+  own (`win::fallback`), when WGC is not supported (`GraphicsCaptureSession::IsSupported` is
+  false), when the display's capture item cannot be made, when the session fails to start, or
+  when it starts and no frame arrives within 2 s (`capture_fallback::WGC_FIRST_FRAME_NS`; WGC
+  delivers a display's picture as soon as it starts, so silence means it will deliver none: a
+  virtual display adapter, some remote sessions). A lost device is `DeviceLost`, never another
+  method. The rules are `capture_fallback`, pure functions with unit tests, as the software
+  encoder's are `software`.
+  - *What a host is told.* `WgcCapture::last_in_effect()` (and `in_effect()` per open capture)
+    gives the method in use and each one passed over with why (`CaptureSkip`: `NotSupported`,
+    `NotAvailable(HRESULT)`, `Failed(HRESULT)`, `NoFrames`, `OtherAdapter`, `Rotated`,
+    `Forced`), and a note says the same. A host that wants to say so in its UI shows it when
+    `CaptureInEffect::fell_back()`. `caps()` is unchanged: the frames are BGRA textures on the
+    stream's device, as WGC's are.
+  - *Where it works.* Duplication reads the desktop image on the adapter that drives the
+    output, so the display must be one of the stream device's adapter's outputs: a display
+    driven by another adapter (a hybrid laptop's other GPU, the adapter policy's option A) is
+    `OtherAdapter`. Its image comes as the panel scans it out, so a rotated display is
+    `Rotated` rather than delivered on its side. It asks for BGRA (`DuplicateOutput1`, else
+    `DuplicateOutput`); an image in any other format ends the method (`NotAvailable`). A
+    display-only driver without duplication answers `DXGI_ERROR_UNSUPPORTED`. In each of these
+    cases no method is left: `start` answers `Unsupported`, or, after WGC delivered nothing,
+    the source is reported gone (`SourceGone::Unavailable`).
+  - *Frames.* `start` (or the first-frame watch) waits until the thread has opened its method,
+    at most 2 s; `stop` only signals the thread, which ends on its own (`wait_threads` waits for
+    it, off the executor; the bench does after close). `AcquireNextFrame` waits at most 100 ms
+    at a time (a stop is seen within that);
+    a timeout is "no new frame". Each new image is copied into a texture that keeps the latest
+    desktop, then into a texture of the capture's own pool (at most 8), which goes back to the
+    pool once its surface is released and every convert that read it has completed, as a WGC
+    frame is closed (`surfaces::Hold::Pool`). Frames are delivered from the capture thread, so
+    the stream's convert and submit run there; the device is multithread-protected. The thread
+    waits out the stream's minimum interval between frames (`CaptureSpec::min_interval_ns`,
+    trimmed by half a refresh as for WGC's `MinUpdateInterval`, and changed by `update`); the
+    changes in between are not lost, since duplication gathers them into its next frame.
+    `source_present_ns` is the frame's `LastPresentTime`.
+  - *The pointer* is drawn as WGC draws it: when `CaptureSpec::cursor` is `Composited` (and
+    after `update` turns it on), never otherwise. Duplication delivers the desktop without the
+    pointer and reports the pointer's position and shape on their own, so the part of the
+    frame under the pointer is read back (a staging texture and a fence, waited on the capture
+    thread), drawn into with the shape's rule (`pointer::draw`: monochrome AND/XOR masks,
+    colour blended by alpha, masked colour replacing or XORing) and written again. A pointer
+    that moves over an unchanged desktop makes a new frame only when it is shown.
+  - *Lost access.* `DXGI_ERROR_ACCESS_LOST` (a desktop switch, a mode change, the secure
+    desktop of a UAC prompt or the lock screen) makes a new duplication. While that fails for
+    a reason that passes (access denied, not currently available), the stream keeps its last
+    picture and the thread tries again after 50 ms, doubling to once a second. A new size is
+    reported with `layout_changed`; an answer that it cannot capture ends the method.
+  - *A window has WGC only.* Desktop Duplication captures whole outputs. Where WGC is not
+    supported, `open` of a `CaptureTarget::Window` answers `Unsupported`; a window session that
+    fails to start answers as before. A host offers windows only where WGC works.
+  - *Bench.* `bench --capture dxgi` captures with Desktop Duplication only, on any PC whose
+    display is on the stream's adapter (`--capture wgc` leaves it out; the default tries WGC
+    first). `--fail-wgc HRESULT` makes every WGC session fail to start with that code, and
+    `--fail-wgc frames` makes it start and deliver nothing, so the fallback can be exercised
+    where WGC works. The report's `capture ...` line (and `capture` in the JSON) says which
+    method ran and why the others were passed over.
 - **Regions.** WGC captures the whole display (`region_in_surface: false`); the video
   processor crops `ConvertJob::source`, so a region needs the convert path and follows live
   moves without touching the capture.
@@ -184,8 +243,8 @@ encoder exists. `win::probe::run` is the bench's full probe, which also times th
     every layout reported during the run, the window's place at the end, and how many frames
     were delivered while a size settled or dropped while the window was minimized. With
     `--size WxH` it also starts on a minimized window.
-- **Capture frames outlive Rust's hold.** A WGC frame read by a recorded blit stays open
-  until the converter's fence passes that blit, even when the executor releases the surface
+- **Capture frames outlive Rust's hold.** A WGC frame (or a capture thread's pool texture)
+  read by a recorded blit stays open until the converter's fence passes that blit, even when the executor releases the surface
   as soon as `convert` returns (`Surfaces::retire` / `reap`). Only values the GPU has completed
   close frames: a fence wait that times out (a TDR in progress) leaves them open for a later
   value, or until the slot table is dropped. Frames the pool dropped unseen are reported with
