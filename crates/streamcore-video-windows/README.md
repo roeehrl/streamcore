@@ -140,8 +140,21 @@ encoder exists. `win::probe::run` is the bench's full probe, which also times th
   when it starts and no frame arrives within 2 s (`capture_fallback::WGC_FIRST_FRAME_NS`; WGC
   delivers a display's picture as soon as it starts, so silence means it will deliver none: a
   virtual display adapter, some remote sessions). A lost device is `DeviceLost`, never another
-  method. The rules are `capture_fallback`, pure functions with unit tests, as the software
-  encoder's are `software`.
+  method; a display whose monitor is gone when the capture opens is `SourceGone`, and a start
+  called on a thread without a `DispatcherQueue` is `Unsupported`. The rules are
+  `capture_fallback`, pure functions with unit tests, as the software encoder's are `software`.
+  - *WGC again.* Where WGC delivered no frame or failed to start for a reason that passes
+    (`capture_fallback::retries_later`: not where it is not supported or not available), a
+    one-shot timer on the executor tries it again after 15 s, then at doubling intervals up to
+    4 min (`FIRST_RETRY_LATER`, `MAX_RETRY_LATER`), while Desktop Duplication keeps the picture
+    coming: a display asleep when the stream started, or a GPU too busy to compose in time,
+    gets WGC back (with rotation, any adapter, and the pointer drawn by the compositor). The
+    new session is watched for its first frame as the first one was. Its first frame stops the
+    thread (`Control::hand_over` waits out a frame the thread is delivering at that moment, so
+    no frame of the thread follows WGC's) and is delivered; a layout is reported if WGC's size
+    differs from the one the thread last reported. A session that delivers nothing again is
+    stopped, and the thread goes on. Updates (`min_interval_ns`, `cursor`) reach both while
+    both run, and a later session starts with them.
   - *What a host is told.* `WgcCapture::last_in_effect()` (and `in_effect()` per open capture)
     gives the method in use and each one passed over with why (`CaptureSkip`: `NotSupported`,
     `NotAvailable(HRESULT)`, `Failed(HRESULT)`, `NoFrames`, `OtherAdapter`, `Rotated`,
@@ -156,15 +169,23 @@ encoder exists. `win::probe::run` is the bench's full probe, which also times th
     `DuplicateOutput`); an image in any other format ends the method (`NotAvailable`). A
     display-only driver without duplication answers `DXGI_ERROR_UNSUPPORTED`. In each of these
     cases no method is left: `start` answers `Unsupported`, or, after WGC delivered nothing,
-    the source is reported gone (`SourceGone::Unavailable`).
-  - *Frames.* `start` (or the first-frame watch) waits until the thread has opened its method,
-    at most 2 s; `stop` only signals the thread, which ends on its own (`wait_threads` waits for
-    it, off the executor; the bench does after close). `AcquireNextFrame` waits at most 100 ms
-    at a time (a stop is seen within that);
-    a timeout is "no new frame". Each new image is copied into a texture that keeps the latest
-    desktop, then into a texture of the capture's own pool (at most 8), which goes back to the
-    pool once its surface is released and every convert that read it has completed, as a WGC
-    frame is closed (`surfaces::Hold::Pool`). Frames are delivered from the capture thread, so
+    the source is reported gone (`SourceGone::Unavailable`). While it runs, a frame of another
+    size than the duplication's makes a new duplication, and a display turned to a rotated
+    orientation keeps the last picture (a note says so) and is looked at again once a second
+    until it is upright, rather than ending the stream.
+  - *Frames.* `start` (and the first-frame watch) only starts the thread, which opens its
+    method and answers the start's `op_done` itself (after the watch, it reports the source
+    gone when no method opens), so a slow open never holds the executor; the stream's op
+    timeout bounds an open that never returns. `stop` only signals the thread, which ends on its
+    own (`wait_threads` waits for it, off the executor; the bench does after close).
+    `AcquireNextFrame` waits at most 100 ms at a time (a stop is seen within that); a timeout
+    is "no new frame". The first frame of each duplication is copied and delivered
+    whatever it reports (it may report only the pointer on a still desktop), so a still desktop
+    shows from the start and after a new duplication. Each new image is copied into a texture
+    that keeps the latest desktop, then into a texture of the capture's own pool (at most 8),
+    which goes back to the pool once its surface is released and every convert that read it
+    has completed, as a WGC frame is closed (`surfaces::Hold::Pool`), or at once if it was not
+    delivered. Frames are delivered from the capture thread, so
     the stream's convert and submit run there; the device is multithread-protected. The thread
     waits out the stream's minimum interval between frames (`CaptureSpec::min_interval_ns`,
     trimmed by half a refresh as for WGC's `MinUpdateInterval`, and changed by `update`); the
@@ -189,8 +210,11 @@ encoder exists. `win::probe::run` is the bench's full probe, which also times th
     display is on the stream's adapter (`--capture wgc` leaves it out; the default tries WGC
     first). `--fail-wgc HRESULT` makes every WGC session fail to start with that code, and
     `--fail-wgc frames` makes it start and deliver nothing, so the fallback can be exercised
-    where WGC works. The report's `capture ...` line (and `capture` in the JSON) says which
-    method ran and why the others were passed over.
+    where WGC works; `:N` (`--fail-wgc frames:1`, `--fail-wgc 80004005:1`) fails only the first
+    N sessions, so the later try at WGC takes the display back (after 15 s: run with the
+    default 30 s or longer). The report's `capture ...` line (and `capture` in the JSON) says
+    which method the stream ended on and why the others were passed over; the notes say each
+    move (`capture: ...`).
 - **Regions.** WGC captures the whole display (`region_in_surface: false`); the video
   processor crops `ConvertJob::source`, so a region needs the convert path and follows live
   moves without touching the capture.
