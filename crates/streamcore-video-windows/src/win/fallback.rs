@@ -34,7 +34,8 @@
 //! interval of the stream (the display's refresh interval while the stream has none), with the
 //! pointer drawn in by Windows when the capture shows it, makes the copy opaque, and delivers it
 //! only when it differs from the last one, uploaded into a pool texture. A display that moved or
-//! changed size is copied from its new rectangle. A failure that passes keeps the last picture
+//! changed size is copied from its new rectangle; one whose monitor is gone ends the capture with
+//! `source_gone` (`SourceGone::Unavailable`). A failure that passes keeps the last picture
 //! and tries again. When GDI took over because Desktop Duplication failed at its start for a
 //! reason that passes, the thread tries Desktop Duplication again after
 //! [`crate::capture_fallback::FIRST_RETRY_LATER`], then at doubling intervals, and goes back to
@@ -186,6 +187,8 @@ enum Grab {
     Next(CaptureSkip),
     /// The device is gone.
     DeviceLost,
+    /// The display is gone (its monitor has no rectangle any more).
+    Gone,
 }
 
 trait Grabber {
@@ -404,6 +407,14 @@ fn run(p: Params, control: &Control, on_open: OnOpen) {
                         .into(),
                 );
                 control.sleep(DEVICE_LOST_WAIT);
+            }
+            Grab::Gone => {
+                p.notes.note(format!(
+                    "capture: {}: the display is gone",
+                    p.methods[index].name()
+                ));
+                control.tell(|| p.events.source_gone(p.id, SourceGone::Unavailable));
+                return;
             }
             Grab::Next(skip) => {
                 let method = p.methods[index];
@@ -732,10 +743,11 @@ impl GdiGrabber {
         }
     }
 
-    /// Follows the display to a new rectangle; `Resized` when its size changed.
+    /// Follows the display to a new rectangle; `Resized` when its size changed, `Gone` when its
+    /// monitor has none (unplugged, or its handle no longer valid).
     fn follow(&mut self) -> Result<Option<Grab>, u32> {
         let Some(rect) = monitor_rect_now(self.hmonitor) else {
-            return Ok(None);
+            return Ok(Some(Grab::Gone));
         };
         if rect == self.screen.rect() {
             return Ok(None);

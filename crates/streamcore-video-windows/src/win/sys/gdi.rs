@@ -1,7 +1,11 @@
-//! A display copied with GDI: `BitBlt` with `CAPTUREBLT` from the screen's device context into a
+//! A display copied with GDI: `BitBlt` (`SRCCOPY`) from the screen's device context into a
 //! top-down 32-bit DIB section, and the pointer drawn into the copy with `DrawIconEx`. It works on
 //! any display driver (a display-only driver, a virtual machine's basic display, a remote
 //! session), at the CPU's cost.
+//!
+//! Without `CAPTUREBLT`: the desktop is composed by DWM (always, from Windows 8), and the screen's
+//! device context reads the composed image, layered windows included, so the flag adds nothing
+//! here, while it is known to make the pointer flicker, which a copy at every poll would show.
 //!
 //! Coordinates are physical desktop pixels: the calling thread must be per-monitor DPI aware
 //! (`d3d::PhysicalPixels`) while it creates and uses a [`ScreenCopy`]. A `ScreenCopy` holds GDI
@@ -10,7 +14,7 @@
 use std::ffi::c_void;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC,
     SRCCOPY, SelectObject,
 };
@@ -133,7 +137,7 @@ impl ScreenCopy {
                 Some(self.screen),
                 self.rect[0],
                 self.rect[1],
-                SRCCOPY | CAPTUREBLT,
+                SRCCOPY,
             )
         }
         .map_err(|e| code(&e))?;
