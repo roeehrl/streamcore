@@ -799,6 +799,14 @@ impl WgcCapture {
                 .collect(),
             in_effect: in_effect.clone(),
             notes: self.notes.clone(),
+            gone: {
+                let me = self.me.clone();
+                Box::new(move |reason| {
+                    if let Some(me) = me.upgrade() {
+                        me.report_gone(id, reason);
+                    }
+                })
+            },
             layout: Box::new(move |(w, h)| {
                 Some(layout_of(
                     display,
@@ -812,33 +820,65 @@ impl WgcCapture {
         };
         *guard(&self.last) = Some(in_effect);
         let me = self.me.clone();
-        let on_open: OnOpen = Box::new(move |opened| match op {
-            Some(op) => events.op_done(op, opened.err()),
-            None => {
-                if opened.is_err()
-                    && let Some(me) = me.upgrade()
-                {
-                    me.report_gone(id, SourceGone::Unavailable);
+        let opened_control = control.clone();
+        let on_open: OnOpen = Box::new(move |opened| {
+            let Err(error) = opened else {
+                if let Some(op) = op {
+                    events.op_done(op, None);
+                }
+                return;
+            };
+            // No method opened: the capture keeps no thread, so a later start can make one and
+            // the later try at WGC has nothing to take back.
+            if let Some(me) = me.upgrade() {
+                me.thread_ended(id, &opened_control);
+            }
+            match op {
+                Some(op) => events.op_done(op, Some(error)),
+                None => {
+                    if let Some(me) = me.upgrade() {
+                        me.report_gone(id, SourceGone::Unavailable);
+                    }
                 }
             }
         });
-        let join = fallback::spawn(params, control.clone(), on_open)?;
-        guard(&self.threads).push(join);
-        let run = ThreadRun {
-            control,
-            _timer: self.timer_period.then(TimerPeriod::acquire),
-        };
-        match self.lock().captures.get_mut(&id) {
-            Some(cap) => cap.thread = Some(run),
-            None => {
-                run.control.stop();
+        // The run is the capture's before the thread starts, so `on_open` finds it to clear.
+        {
+            let mut state = self.lock();
+            let Some(cap) = state.captures.get_mut(&id) else {
                 return Ok(());
-            }
+            };
+            cap.thread = Some(ThreadRun {
+                control: control.clone(),
+                _timer: self.timer_period.then(TimerPeriod::acquire),
+            });
         }
+        let join = match fallback::spawn(params, control.clone(), on_open) {
+            Ok(join) => join,
+            Err(e) => {
+                self.thread_ended(id, &control);
+                return Err(e);
+            }
+        };
+        guard(&self.threads).push(join);
         if retries_later(CaptureMethod::Wgc, skip) {
             self.retry_wgc_later(id, 0);
         }
         Ok(())
+    }
+
+    /// The capture's thread with `control` ended before it captured anything (no method opened,
+    /// or it could not be started): the capture keeps no thread.
+    fn thread_ended(&self, id: CaptureId, control: &Arc<Control>) {
+        let mut state = self.lock();
+        if let Some(cap) = state.captures.get_mut(&id)
+            && cap
+                .thread
+                .as_ref()
+                .is_some_and(|run| Arc::ptr_eq(&run.control, control))
+        {
+            cap.thread = None;
+        }
     }
 
     /// Arms the later try at WGC for a display a thread captures, `retry_later_delay(tries)`
@@ -890,14 +930,22 @@ impl WgcCapture {
     /// stopped again (`on_watch`).
     fn on_wgc_retry(&self, id: CaptureId) {
         let (tries, has_item, hmonitor) = {
-            let state = self.lock();
-            let Some(cap) = state.captures.get(&id) else {
+            let mut state = self.lock();
+            let Some(cap) = state.captures.get_mut(&id) else {
                 return;
             };
             let Some(retry) = &cap.retry else {
                 return;
             };
-            if cap.thread.is_none() || cap.running.is_some() || cap.gone_reported {
+            // No thread to take the display back from (its start failed), or the source was
+            // reported gone: the try is dropped, never a session on a capture that has ended.
+            if cap.thread.is_none() || cap.gone_reported {
+                if let Some(retry) = cap.retry.take() {
+                    retry.cancel();
+                }
+                return;
+            }
+            if cap.running.is_some() {
                 return;
             }
             let Source::Display(display) = cap.source else {

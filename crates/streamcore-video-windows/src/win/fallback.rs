@@ -151,6 +151,9 @@ pub struct Params {
     pub notes: Arc<Notes>,
     /// The display's layout at a new size.
     pub layout: Box<dyn Fn((u32, u32)) -> Option<DisplayLayout> + Send>,
+    /// Reports the display gone through the capture (`WgcCapture::report_gone`), so it is
+    /// reported once and a later try at WGC knows; never `events.source_gone` directly.
+    pub gone: Box<dyn Fn(SourceGone) + Send>,
 }
 
 /// What one try at a frame gave.
@@ -325,7 +328,7 @@ fn run(p: Params, control: &Control, on_open: OnOpen) {
                             method.name(),
                             skip.reason()
                         ));
-                        control.tell(|| p.events.source_gone(p.id, SourceGone::Unavailable));
+                        control.tell(|| (p.gone)(SourceGone::Unavailable));
                         return;
                     }
                 }
