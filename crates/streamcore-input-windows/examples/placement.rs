@@ -35,9 +35,11 @@
 //! The run also checks `running_apps` with windows of its own: an entry with no area that owns
 //! a shown window (as some legacy apps' taskbar windows do) is listed with that window as its
 //! content, also while it is minimized with that window hidden, and `resolve_content` finds it
-//! again once restored; one with no area that shows nothing is not listed, with
-//! `WS_EX_APPWINDOW` or without; and one whose main window asks for a taskbar button of its own
-//! is listed once, as that main window. And it opens a DPI-unaware, a system-aware and a per-monitor-aware window in the
+//! again once restored, the window it last activated and not a larger form it never showed;
+//! one with no area that shows nothing is not listed, with `WS_EX_APPWINDOW` or without; one
+//! whose main window asks for a taskbar button of its own is listed once, as that main window,
+//! and is the `listed_entry` of a dialog that window owns; and a floating window with a button
+//! of its own is never an entry's content. And it opens a DPI-unaware, a system-aware and a per-monitor-aware window in the
 //! second copy and fits each. At 100 % scaling no window is stretched, so all three are placed
 //! in physical pixels; only a scaled monitor exercises the conversion `set_window_rect` does
 //! for the first two. A refused placement prints its reason (`try_set_window_rect`).
@@ -91,11 +93,12 @@ mod placement {
     };
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, IsHungAppWindow, MSG, PM_REMOVE,
-        PeekMessageW, RegisterClassW, SHOW_WINDOW_CMD, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
-        SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, ShowWindow, ShowWindowAsync, TranslateMessage,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX,
-        WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetLastActivePopup,
+        IsHungAppWindow, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SHOW_WINDOW_CMD, SW_HIDE,
+        SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+        ShowWindow, ShowWindowAsync, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
+        WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        WS_SYSMENU,
     };
     use windows::core::{HSTRING, PCWSTR, w};
 
@@ -326,6 +329,8 @@ mod placement {
         entry: WindowId,
         main: WindowId,
         dialog: WindowId,
+        shadow_main: WindowId,
+        shadow_dialog: WindowId,
     }
 
     fn open_empty_entries(tag: &str) -> Option<LegacyApp> {
@@ -345,13 +350,23 @@ mod placement {
             Some(entry),
             (640, 420),
         )?;
+        // Shown without activation, so the main window stays the one it last activated.
         let dialog = open_window_ex(
             &format!("placement {tag} entry dialog"),
             Default::default(),
             WS_POPUP | WS_CAPTION | WS_SYSMENU,
-            SW_SHOWNORMAL,
+            SW_SHOWNOACTIVATE,
             Some(entry),
             (300, 200),
+        )?;
+        // A form created and never shown, larger than the main window (an options dialog).
+        let _ = open_window_ex(
+            &format!("placement {tag} entry options"),
+            Default::default(),
+            WS_OVERLAPPEDWINDOW,
+            SW_HIDE,
+            Some(entry),
+            (1000, 700),
         )?;
         // An empty taskbar window whose main window asks for a button of its own: the main
         // window is listed, and the empty one not a second time.
@@ -363,13 +378,48 @@ mod placement {
             None,
             (0, 0),
         )?;
-        let _ = open_window_ex(
+        let shadow_main = open_window_ex(
             &format!("placement {tag} shadow main"),
             WS_EX_APPWINDOW,
             WS_OVERLAPPEDWINDOW,
             SW_SHOWNORMAL,
             Some(shadow),
             (500, 360),
+        )?;
+        let shadow_dialog = open_window_ex(
+            &format!("placement {tag} shadow dialog"),
+            Default::default(),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            SW_SHOWNOACTIVATE,
+            Some(shadow_main),
+            (300, 200),
+        )?;
+        // An empty taskbar window owning a large floating window with a button of its own and
+        // a main window without one: the floating window is listed itself, and the entry is
+        // listed with the main window as its content.
+        let floating = open_window_ex(
+            &format!("placement {tag} float entry"),
+            Default::default(),
+            WS_POPUP,
+            SW_SHOWNORMAL,
+            None,
+            (0, 0),
+        )?;
+        let _ = open_window_ex(
+            &format!("placement {tag} float palette"),
+            WS_EX_APPWINDOW,
+            WS_OVERLAPPEDWINDOW,
+            SW_SHOWNOACTIVATE,
+            Some(floating),
+            (900, 700),
+        )?;
+        let _ = open_window_ex(
+            &format!("placement {tag} float main"),
+            Default::default(),
+            WS_OVERLAPPEDWINDOW,
+            SW_SHOWNOACTIVATE,
+            Some(floating),
+            (600, 400),
         )?;
         let _ = open_window_ex(
             &format!("placement {tag} empty app"),
@@ -391,7 +441,17 @@ mod placement {
             entry: window_id(entry)?,
             main: window_id(main)?,
             dialog: window_id(dialog)?,
+            shadow_main: window_id(shadow_main)?,
+            shadow_dialog: window_id(shadow_dialog)?,
         })
+    }
+
+    /// The window of this example's class with this exact title, listed or not.
+    fn top_level(title: &str) -> Option<WindowId> {
+        let wide = HSTRING::from(title);
+        // SAFETY: the class and title are NUL-terminated strings that outlive the call.
+        let found = unsafe { FindWindowW(CLASS, &wide) }.ok()?;
+        window_id(found)
     }
 
     /// Posts a show command to a window of another thread.
@@ -417,11 +477,14 @@ mod placement {
             entry,
             main,
             dialog,
+            shadow_main,
+            shadow_dialog,
         } = legacy;
         let title = |name: &str| format!("placement {tag} {name}");
         // Waits for the listed ones; the others are then checked against the same list.
         let _ = find(&title("entry"));
         let _ = find(&title("shadow main"));
+        let _ = find(&title("float entry"));
 
         let apps = desktop::running_apps();
         let listed = |name: &str| apps.iter().find(|app| app.title == title(name));
@@ -458,13 +521,40 @@ mod placement {
                 None => Err("the main window is not listed".into()),
             },
         );
-        // Minimized as a legacy app minimizes: its forms hidden, its taskbar window iconic.
         out.check(
-            "a minimized entry with no area resolves to the window it hid",
+            "a window an empty entry owns and that is listed itself is not its content",
+            match (listed("float entry"), listed("float palette")) {
+                (Some(app), Some(palette)) => {
+                    let main = top_level(&title("float main"));
+                    ensure(
+                        palette.content == palette.window
+                            && Some(app.content) == main
+                            && app.content != palette.window,
+                        || format!("{app:?}; palette {palette:?}; float main {main:?}"),
+                    )
+                }
+                (app, palette) => Err(format!("entry {app:?}, palette {palette:?}")),
+            },
+        );
+        out.check("a dialog's listed entry is the first owner with a button", {
+            let of_dialog = desktop::listed_entry(shadow_dialog);
+            let of_legacy = desktop::listed_entry(dialog);
+            ensure(of_dialog == shadow_main && of_legacy == entry, || {
+                format!(
+                    "shadow dialog -> {of_dialog:?} (expected {shadow_main:?}), entry dialog -> \
+                     {of_legacy:?} (expected {entry:?})"
+                )
+            })
+        });
+        // Minimized as a legacy app minimizes: its taskbar window iconic, its forms hidden
+        // (Windows hides the windows a minimized window owns; they are hidden here too). The
+        // larger options form was never shown: the window last active is the content.
+        out.check(
+            "a minimized entry with no area resolves to the window it last activated",
             {
+                show_async(entry, SW_MINIMIZE);
                 show_async(main, SW_HIDE);
                 show_async(dialog, SW_HIDE);
-                show_async(entry, SW_MINIMIZE);
                 ensure(
                     wait_until(|| {
                         desktop::running_apps()
@@ -476,7 +566,9 @@ mod placement {
                 .and_then(|()| {
                     let apps = desktop::running_apps();
                     let app = apps.iter().find(|app| app.window == entry);
-                    out.info(&format!("minimized: {app:?}"));
+                    // SAFETY: a query on a window handle.
+                    let last = window_id(unsafe { GetLastActivePopup(hwnd(entry)) });
+                    out.info(&format!("minimized: {app:?}, last active popup {last:?}"));
                     ensure(app.is_some_and(|app| app.content == main), || {
                         format!("{app:?}, expected content {main:?}")
                     })?;
@@ -490,7 +582,7 @@ mod placement {
         out.check("a restored entry resolves to the window it shows again", {
             show_async(entry, SW_RESTORE);
             show_async(main, SW_SHOWNORMAL);
-            show_async(dialog, SW_SHOWNORMAL);
+            show_async(dialog, SW_SHOWNOACTIVATE);
             ensure(
                 wait_until(|| {
                     window_layout(main).is_some_and(|l| !l.minimized)

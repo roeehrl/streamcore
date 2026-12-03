@@ -47,8 +47,8 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, GetWindowDpiAwarenessContext, MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
-    GetClassNameW, GetClientRect, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW,
+    EnumWindows, FindWindowExW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetClientRect,
+    GetForegroundWindow, GetLastActivePopup, GetShellWindow, GetWindow, GetWindowLongW,
     GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, InternalGetWindowText,
     IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SET_WINDOW_POS_FLAGS,
     SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
@@ -309,13 +309,6 @@ pub fn normal_size_unscaled(window: WindowId) -> Option<(i64, i64)> {
         i64::from(rect.right) - i64::from(rect.left),
         i64::from(rect.bottom) - i64::from(rect.top),
     ))
-}
-
-/// The window at the end of the window's chain of owners (`GetAncestor(GA_ROOTOWNER)`): the
-/// window itself when it has no owner. `None` for a window that is gone.
-pub fn root_owner(window: WindowId) -> Option<WindowId> {
-    // SAFETY: a query on a window handle; null for one that names no window.
-    id(unsafe { GetAncestor(handle(window), GA_ROOTOWNER) })
 }
 
 /// The DPI awareness the window was created with (`GetWindowDpiAwarenessContext`,
@@ -652,10 +645,19 @@ pub fn top_level_windows() -> Vec<WindowId> {
 }
 
 /// Posts a restore to a minimized or maximized window (`ShowWindowAsync`, so the caller never
-/// waits for the window's thread). `SW_RESTORE` also activates the window.
-pub fn restore(window: WindowId) {
+/// waits for the window's thread). `SW_RESTORE` also activates the window. Whether Windows
+/// started the operation (false for a window that is gone, or one it refuses to post to).
+pub fn restore(window: WindowId) -> bool {
     // SAFETY: posts a show command to a window handle; nothing happens for one that names none.
-    let _ = unsafe { ShowWindowAsync(handle(window), SW_RESTORE) };
+    unsafe { ShowWindowAsync(handle(window), SW_RESTORE) }.as_bool()
+}
+
+/// The window's most recently active popup (`GetLastActivePopup`): a window it owns, or the
+/// window itself when it was the last active, owns none, or is owned. `None` for a window that
+/// is gone.
+pub fn last_active_popup(window: WindowId) -> Option<WindowId> {
+    // SAFETY: a query on a window handle; null for one that names no window.
+    id(unsafe { GetLastActivePopup(handle(window)) })
 }
 
 /// `SetForegroundWindow`: whether Windows brought the window to the foreground.
