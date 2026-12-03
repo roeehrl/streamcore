@@ -296,11 +296,18 @@ impl Injector {
     ///    opening the menu bar of the app that gets it. A held Alt has counted as input already,
     ///    and a tap would release it; with Shift held, left Alt is Windows' default hotkey for the
     ///    next input language, so no tap is sent and Windows may refuse.
-    /// 2. `Gone` for a window that has closed; `Refused` for one that is hidden or not responding
-    ///    (`IsHungAppWindow`), so a hung app cannot stall the injection thread.
+    /// 2. `Gone` for a window that has closed; `Refused` for one that is hidden, cloaked
+    ///    (`DWMWA_CLOAKED`: on another virtual desktop, or hidden by the shell or its app while
+    ///    nominally visible) or not responding. Not responding: `IsHungAppWindow`, or a `WM_NULL`
+    ///    sent with `SendMessageTimeout` (`SMTO_ABORTIFHUNG`) not answered within a quarter of a
+    ///    second, which also catches a thread that stopped taking its messages too recently for
+    ///    `IsHungAppWindow` (several seconds). So a hung app does not stall the injection thread.
     /// 3. The injection thread's input is attached (`AttachThreadInput`) to the target window's
-    ///    thread and to the foreground window's thread (unless that window is not responding),
-    ///    then `SetForegroundWindow`, then both are detached again, whatever happened.
+    ///    thread and to the foreground window's thread (unless that window does not respond, by
+    ///    the same test), then `SetForegroundWindow`, then both are detached again, whatever
+    ///    happened. `SetForegroundWindow` with the input attached can wait for those threads: one
+    ///    that stops responding in the moment between the test and the call holds the injection
+    ///    thread until it responds again. The test makes that window a few milliseconds wide.
     /// 4. Only if Windows agreed: the window is raised to the top of the Z order and, if it is
     ///    minimized, restored, both posted (`SetWindowPos` with `SWP_ASYNCWINDOWPOS`,
     ///    `ShowWindowAsync(SW_RESTORE)`), so the injection thread never waits for the window's

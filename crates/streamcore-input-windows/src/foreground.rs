@@ -15,7 +15,8 @@ pub enum Activation {
     /// Windows made the window the foreground window. `restored`: it was minimized, and a
     /// restore was posted to it (not awaited).
     Activated { restored: bool },
-    /// Windows refused, or the window is hidden or not responding. Nothing was changed: a
+    /// Windows refused, or the window is hidden, cloaked (on another virtual desktop, for one)
+    /// or not responding. Nothing was changed: a
     /// minimized window stays minimized. Windows may flash its taskbar button instead.
     Refused,
     /// No such window: it has closed.

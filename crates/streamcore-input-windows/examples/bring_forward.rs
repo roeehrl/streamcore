@@ -9,7 +9,9 @@
 //! second copy of itself (`--front`) whose own window takes the foreground, so this process is in
 //! the background and Windows' foreground lock applies to it. Then it brings its target forward:
 //! from behind the other process's window, and again from minimized. It also checks that a closed
-//! window is `Gone`, a hidden one `Refused`, a stale lease refused and no Alt left down.
+//! window is `Gone`; that a hidden one, a cloaked one (as on another virtual desktop) and one whose
+//! thread has just stopped taking messages (too recently for `IsHungAppWindow`) are `Refused`,
+//! the last within a second; that a stale lease is refused; and that no Alt is left down.
 //!
 //! Every check prints `PASS name`, `FAIL name: detail` or `SKIP name: reason` (an `INFO` line is
 //! not a check); the last line is `BRING_FORWARD n passed, m failed`, and the exit code is 0 only
@@ -48,14 +50,15 @@ mod check {
     use streamcore_input_windows::desktop::{self, SessionState, WindowId};
     use streamcore_input_windows::{Activation, InjectError, Injector, InputLease};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IsIconic, IsWindow, MSG,
         PostMessageW, PostThreadMessageW, RegisterClassW, SW_MINIMIZE, ShowWindow,
-        TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_QUIT, WNDCLASSW, WS_OVERLAPPEDWINDOW,
-        WS_VISIBLE,
+        TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_QUIT, WNDCLASSW,
+        WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     };
     use windows::core::{HSTRING, w};
 
@@ -64,6 +67,9 @@ mod check {
     /// How long a check waits for Windows to show the outcome.
     const SETTLE: Duration = Duration::from_secs(3);
     const VK_MENU: i32 = 0x12;
+    /// Posted to a test window, it keeps the window's thread from taking messages this long.
+    const BUSY: u32 = WM_APP + 1;
+    const BUSY_FOR: Duration = Duration::from_secs(3);
 
     fn hwnd(raw: isize) -> HWND {
         HWND(raw as *mut c_void)
@@ -107,6 +113,11 @@ mod check {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if message == BUSY {
+            // The window's thread stops taking messages for a while, as a hanging app's does.
+            sleep(BUSY_FOR);
+            return LRESULT(0);
+        }
         // SAFETY: the arguments are passed on exactly as the system delivered them; the default
         // handling of WM_CLOSE destroys the window.
         unsafe { DefWindowProcW(window, message, wparam, lparam) }
@@ -213,6 +224,63 @@ mod check {
                 DispatchMessageW(&message);
             }
         }
+    }
+
+    /// A cloaked window (DWMWA_CLOAK, as Windows cloaks one on another virtual desktop) is
+    /// refused, though it is visible.
+    fn cloaked(report: &mut Report, injector: &Injector, lease: &InputLease) {
+        let name = "cloaked window";
+        let windows = match Windows::open(&[("bring_forward check: cloaked", true)]) {
+            Ok(windows) => windows,
+            Err(error) => return report.fail(name, &error),
+        };
+        let window = windows.handles[0];
+        let cloak = windows::core::BOOL::from(true);
+        // SAFETY: cloaks this process's own window; `cloak` is a live BOOL of the size given.
+        let cloaked = unsafe {
+            DwmSetWindowAttribute(
+                hwnd(window),
+                DWMWA_CLOAK,
+                (&raw const cloak).cast(),
+                size_of::<windows::core::BOOL>() as u32,
+            )
+        };
+        if let Err(error) = cloaked {
+            return report.skip(name, &format!("the window could not be cloaked: {error}"));
+        }
+        let answer = injector.bring_forward(id(window), lease, TURN);
+        report.check(
+            name,
+            answer == Ok(Activation::Refused) && !foreground_is(window),
+            &format!("{answer:?}"),
+        );
+    }
+
+    /// A window whose thread has just stopped taking messages (too recently for
+    /// `IsHungAppWindow`) is refused quickly, and the injection thread is not held up.
+    fn not_responding(report: &mut Report, injector: &Injector, lease: &InputLease) {
+        let name = "window not responding";
+        let windows = match Windows::open(&[("bring_forward check: not responding", true)]) {
+            Ok(windows) => windows,
+            Err(error) => return report.fail(name, &error),
+        };
+        let window = windows.handles[0];
+        // SAFETY: posts a message of this example's own to this process's own window.
+        if let Err(error) = unsafe { PostMessageW(Some(hwnd(window)), BUSY, WPARAM(0), LPARAM(0)) }
+        {
+            return report.fail(name, &format!("post: {error}"));
+        }
+        // Let the window's thread take the message and start its wait.
+        sleep(Duration::from_millis(200));
+        let started = Instant::now();
+        let answer = injector.bring_forward(id(window), lease, TURN);
+        let took = started.elapsed();
+        report.check(
+            name,
+            answer == Ok(Activation::Refused) && took < Duration::from_secs(1),
+            &format!("{answer:?} in {} ms", took.as_millis()),
+        );
+        // The window's thread answers again once its wait is over; `windows` ends it.
     }
 
     // The second process: one window that takes the foreground when asked.
@@ -438,6 +506,9 @@ mod check {
             answer == Ok(Activation::Refused) && !foreground_is(hidden),
             &format!("{answer:?}"),
         );
+
+        cloaked(report, &injector, &lease);
+        not_responding(report, &injector, &lease);
 
         // From behind another process's window.
         let mut other = match Other::start() {

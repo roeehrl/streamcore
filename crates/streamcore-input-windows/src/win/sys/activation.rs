@@ -1,17 +1,22 @@
 //! What bringing a window forward needs beyond the desktop reads: the threads behind windows,
 //! attaching the calling thread's input to another thread's for a moment, whether a window
-//! responds, and the posted raise and restore. A [`WindowId`] is a window handle kept as a
+//! responds or is cloaked, and the posted raise and restore. A [`WindowId`] is a window handle kept as a
 //! number; a stale one only makes these calls find nothing.
 
 use std::ffi::c_void;
 
 use crate::desktop::WindowId;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowThreadProcessId, HWND_TOP, IsHungAppWindow, SW_RESTORE, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindowAsync,
+    GetWindowThreadProcessId, HWND_TOP, IsHungAppWindow, SMTO_ABORTIFHUNG, SMTO_BLOCK, SW_RESTORE,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetWindowPos,
+    ShowWindowAsync, WM_NULL,
 };
+
+/// How long a window's thread has to answer [`responds`]'s message.
+const RESPONSE_TIMEOUT_MS: u32 = 250;
 
 fn handle(window: WindowId) -> HWND {
     HWND(window.0 as *mut c_void)
@@ -28,6 +33,49 @@ pub fn window_thread(window: WindowId) -> u32 {
 pub fn is_hung(window: WindowId) -> bool {
     // SAFETY: a query on a window handle; false for one that names no window.
     unsafe { IsHungAppWindow(handle(window)) }.as_bool()
+}
+
+/// Whether the window's thread takes its messages now: not [`is_hung`], and a `WM_NULL` sent to
+/// it is answered within [`RESPONSE_TIMEOUT_MS`] (`SendMessageTimeoutW` with `SMTO_ABORTIFHUNG`,
+/// and `SMTO_BLOCK` so the calling thread handles nothing else meanwhile). This catches a thread
+/// that stopped responding too recently for `IsHungAppWindow`, which waits several seconds.
+pub fn responds(window: WindowId) -> bool {
+    if is_hung(window) {
+        return false;
+    }
+    let mut answer = 0usize;
+    // SAFETY: a message with no parameters to a window handle, bounded by the timeout; `answer`
+    // is a live usize the call writes. It fails harmlessly for a handle that names no window.
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            handle(window),
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            RESPONSE_TIMEOUT_MS,
+            Some(&mut answer),
+        )
+    };
+    sent.0 != 0
+}
+
+/// Whether the desktop window manager cloaks the window (`DWMWA_CLOAKED`): it is on another
+/// virtual desktop, or the shell or its app hides it while it is nominally visible. False when
+/// that cannot be read.
+pub fn is_cloaked(window: WindowId) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: `cloaked` is a live u32 the call writes at most `size_of::<u32>()` bytes into, the
+    // size this attribute has; it fails harmlessly for a handle that names no window.
+    let read = unsafe {
+        DwmGetWindowAttribute(
+            handle(window),
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    read.is_ok() && cloaked != 0
 }
 
 /// The calling thread's input attached to another thread's (`AttachThreadInput`). Detached

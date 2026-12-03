@@ -11,9 +11,13 @@ pub(crate) fn bring_forward(window: WindowId) -> Activation {
     if !desktop::is_window(window) {
         return Activation::Gone;
     }
-    // A window that does not take its messages could hold the injection thread up inside
+    // A cloaked window (on another virtual desktop, for one) is not shown, though "visible". A
+    // window that does not take its messages could hold the injection thread up inside
     // SetForegroundWindow while the input is attached to its thread.
-    if !desktop::is_visible(window) || activation::is_hung(window) {
+    if !desktop::is_visible(window)
+        || activation::is_cloaked(window)
+        || !activation::responds(window)
+    {
         return Activation::Refused;
     }
     let target = activation::window_thread(window);
@@ -22,9 +26,9 @@ pub(crate) fn bring_forward(window: WindowId) -> Activation {
     }
     let agreed = {
         let _target = Attached::to(target);
-        // The foreground window's thread too, unless it is the target's or is not responding.
+        // The foreground window's thread too, unless it is the target's or does not respond.
         let _front = desktop::foreground_window()
-            .filter(|front| *front != window && !activation::is_hung(*front))
+            .filter(|front| *front != window && activation::responds(*front))
             .map(activation::window_thread)
             .filter(|thread| *thread != target)
             .and_then(Attached::to);
