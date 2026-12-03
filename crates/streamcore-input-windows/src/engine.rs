@@ -104,6 +104,15 @@ pub trait Backend {
     }
 }
 
+/// Whether [`Injector::bring_forward`](crate::Injector::bring_forward) taps Alt first, given
+/// the modifiers the client holds. Not when it holds Alt: that press has counted already, and a
+/// tap would release the client's Alt. Not when it holds Shift either: left Alt with Shift is
+/// Windows' default hotkey for the next input language, so the tap could switch the user's
+/// layout. Without the tap, Windows may refuse to change the foreground.
+pub(crate) fn taps_alt(held: u8) -> bool {
+    held & (OPTION | SHIFT) == 0
+}
+
 /// The modifier keys in pressing order, as (modifier bit, left key, right key). Command is the
 /// Windows key. Pressed by the engine, a modifier goes down as its left key.
 const MODIFIER_KEYS: [(u8, u16, u16); 4] = [
@@ -836,16 +845,15 @@ impl<B: Backend> Engine<B> {
         self.send(&ops);
     }
 
-    /// Brings a window forward. Unless the client holds Alt, the masked Alt tap
+    /// Brings a window forward. When [`taps_alt`] allows it, the masked Alt tap
     /// ([`keys::MASKED_ALT_TAP`]) goes first, in one batch: an Alt press is input Windows counts
-    /// for the foreground rule, and the mask key keeps the release from opening a menu bar. Alt
-    /// already held by the client has done that, and tapping it would release the client's Alt.
-    /// The backend does the rest. A request withdrawn by its caller does nothing.
+    /// for the foreground rule, and the mask key keeps the release from opening a menu bar. The
+    /// backend does the rest. A request withdrawn by its caller does nothing.
     fn forward(&mut self, request: &ForwardRequest) {
         if !request.ticket.start() {
             return;
         }
-        if self.keyboard.all_modifiers() & OPTION == 0 {
+        if taps_alt(self.keyboard.all_modifiers()) {
             let mut ops = Vec::new();
             for (vk, up) in keys::MASKED_ALT_TAP {
                 if vk == keys::VK_MENU {
@@ -1118,6 +1126,23 @@ mod tests {
     };
     use std::sync::{Arc, Mutex};
     use streamcore_input::{NamedKey, PanDelivery};
+
+    #[test]
+    fn alt_is_tapped_unless_the_client_holds_alt_or_shift() {
+        assert!(taps_alt(0));
+        assert!(taps_alt(CONTROL));
+        assert!(taps_alt(COMMAND));
+        assert!(taps_alt(CONTROL | COMMAND));
+        for held in [
+            OPTION,
+            SHIFT,
+            OPTION | SHIFT,
+            SHIFT | CONTROL,
+            OPTION | COMMAND,
+        ] {
+            assert!(!taps_alt(held), "{held:#x}");
+        }
+    }
 
     const TARGET: TargetRect = TargetRect {
         x: 100,

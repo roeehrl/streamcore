@@ -290,10 +290,12 @@ impl Injector {
     /// **What it does**, when its turn comes (after the events and key jobs posted before it,
     /// paced text included, and never between a paced key's down and up):
     ///
-    /// 1. Unless the client holds Alt, the masked Alt tap
+    /// 1. Unless the client holds Alt or Shift, the masked Alt tap
     ///    ([`MASKED_ALT_TAP`](crate::keys::MASKED_ALT_TAP)) in one `SendInput` batch: Alt down,
     ///    an unassigned key down and up, Alt up. The unassigned key keeps the Alt release from
-    ///    opening the menu bar of the app that gets it.
+    ///    opening the menu bar of the app that gets it. A held Alt has counted as input already,
+    ///    and a tap would release it; with Shift held, left Alt is Windows' default hotkey for the
+    ///    next input language, so no tap is sent and Windows may refuse.
     /// 2. `Gone` for a window that has closed; `Refused` for one that is hidden or not responding
     ///    (`IsHungAppWindow`), so a hung app cannot stall the injection thread.
     /// 3. The injection thread's input is attached (`AttachThreadInput`) to the target window's
@@ -1172,6 +1174,25 @@ mod tests {
             [Step::Keys(vec![(0x12, false)]), Step::Forward(WINDOW)],
             "the client's Alt stays down"
         );
+    }
+
+    #[test]
+    fn no_alt_is_tapped_while_the_client_holds_shift() {
+        // Either Shift: left Alt with Shift switches the input language.
+        for shift in [0xE1, 0xE5] {
+            let calls = Calls::default();
+            let injector = injector(&calls);
+            let lease = injector.lease().expect("free");
+            hold(&injector, &lease, &calls, shift);
+            assert_eq!(
+                injector.bring_forward(WINDOW, &lease, WAIT),
+                Ok(Activation::Activated { restored: false })
+            );
+            let steps = steps(&calls);
+            assert_eq!(steps.len(), 2, "{shift:#x}: {steps:?}");
+            assert_eq!(steps[1], Step::Forward(WINDOW), "{shift:#x}");
+            assert!(!steps.contains(&masked_alt_tap()), "{shift:#x}");
+        }
     }
 
     #[test]
