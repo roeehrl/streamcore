@@ -63,6 +63,10 @@ pub mod codes {
     pub const SEQUENCE: &str = "stream.sequence";
     /// A parked stream got no transport in time (8.8).
     pub const TRANSPORT: &str = "stream.transport";
+    /// The graphics device under the stream was lost (a driver update or reset, a GPU removed or
+    /// hung) and the stage that needed it could not go on. New in v1, so a client can tell it
+    /// from a failure of the stage itself.
+    pub const DEVICE: &str = "stream.device";
     // Canvas.
     pub const FIRST_FRAME: &str = "stream.firstFrame";
     pub const MEMBER_UNAVAILABLE: &str = "stream.memberUnavailable";
@@ -100,6 +104,7 @@ pub mod codes {
         ENCODE,
         SEQUENCE,
         TRANSPORT,
+        DEVICE,
         FIRST_FRAME,
         MEMBER_UNAVAILABLE,
         LAYOUT_CHANGED,
@@ -109,14 +114,51 @@ pub mod codes {
 
 impl MediaError {
     /// The wire code for this error when it ends the stage `stage` (one of
-    /// [`codes`]). Invalid settings, a gone source and a timeout keep their own
-    /// code; everything else is reported as the stage that failed.
+    /// [`codes`]). Invalid settings, a gone source, a lost device and a timeout
+    /// keep their own code; everything else is reported as the stage that failed.
     pub fn wire_code(&self, stage: &'static str) -> &'static str {
         match self {
             Self::InvalidSettings => codes::CONFIG,
             Self::SourceGone => codes::CONTENT,
+            Self::DeviceLost => codes::DEVICE,
             Self::Timeout => codes::TIMEOUT,
             _ => stage,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_with_a_code_of_their_own_keep_it_whatever_the_stage() {
+        for stage in [codes::CAPTURE, codes::OUTPUT, codes::ENCODER, codes::ENCODE] {
+            assert_eq!(MediaError::InvalidSettings.wire_code(stage), codes::CONFIG);
+            assert_eq!(MediaError::SourceGone.wire_code(stage), codes::CONTENT);
+            assert_eq!(MediaError::DeviceLost.wire_code(stage), codes::DEVICE);
+            assert_eq!(MediaError::Timeout.wire_code(stage), codes::TIMEOUT);
+        }
+    }
+
+    #[test]
+    fn other_errors_are_reported_as_the_stage_that_failed() {
+        for error in [
+            MediaError::Unsupported,
+            MediaError::PermissionDenied,
+            MediaError::OutOfResources,
+            MediaError::EncoderFailed { recoverable: true },
+            MediaError::EncoderFailed { recoverable: false },
+            MediaError::Internal,
+        ] {
+            assert_eq!(error.wire_code(codes::ENCODER), codes::ENCODER);
+            assert_eq!(error.wire_code(codes::OUTPUT), codes::OUTPUT);
+        }
+    }
+
+    #[test]
+    fn the_device_code_is_listed() {
+        assert_eq!(codes::DEVICE, "stream.device");
+        assert!(codes::ALL.contains(&codes::DEVICE));
     }
 }

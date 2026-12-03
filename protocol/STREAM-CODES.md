@@ -3,7 +3,7 @@
 The error codes a host reports for a video stream, in a consumer's control protocol (a stream
 command's rejection, a stream failure). The strings are the contract: they are ported unchanged
 from the reference host and defined in `crates/streamcore-video/src/error.rs` (`codes`), which a
-test checks against this file. The only code new in v1 is `session.stale`.
+test checks against this file. The codes new in v1 are `stream.device` and `session.stale`.
 
 | Group | Code | Meaning |
 | --- | --- | --- |
@@ -33,6 +33,7 @@ test checks against this file. The only code new in v1 is `session.stale`.
 | | `stream.encode` | Encoding a frame failed unrecoverably. |
 | | `stream.sequence` | The stream's sequence or generation space is exhausted. |
 | | `stream.transport` | The stream lost its transport and got no new one in time. |
+| | `stream.device` | The graphics device was lost (a driver update or reset, a GPU removed or hung) and the stage that needed it could not go on. Reported in place of that stage's code. |
 | Canvas | `stream.firstFrame` | A canvas member produced no first image in time. |
 | | `stream.memberUnavailable` | A canvas member is unavailable. |
 | | `stream.layoutChanged` | The display layout changed under a canvas. |
