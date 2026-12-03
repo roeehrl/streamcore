@@ -3,6 +3,7 @@
 //! in `sys`.
 
 mod activation;
+pub(crate) mod ink;
 pub(crate) mod sys;
 
 use crate::desktop::WindowId;

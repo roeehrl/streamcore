@@ -41,6 +41,9 @@
 //! the Alt tap Windows wants to see goes in order with the client's keys, never between a key's
 //! down and up.
 //!
+//! **Pen settings.** [`ink::pen_settings`] reads the Windows Ink settings that change what
+//! injected pen input does (Windows 11's shell handwriting), for a host to warn about.
+//!
 //! **Desktop state.** [`desktop`] reads what a host reports beside the stream and acts on: the
 //! focused window's keyboard layout, the foreground app, the windows a switcher would list,
 //! bringing one to the foreground, where a window is (the [`TargetRect`] for a stream of that
@@ -53,6 +56,7 @@
 
 pub mod desktop;
 pub mod geometry;
+pub mod ink;
 pub mod keys;
 pub mod layout;
 pub mod lease;

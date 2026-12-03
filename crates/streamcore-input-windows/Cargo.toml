@@ -34,6 +34,8 @@ windows = { workspace = true, features = [
     "Win32_UI_Input_Pointer",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+    # WinRT: the pen settings (`ink::pen_settings`), which Win32 does not expose.
+    "UI_Input_Inking",
 ] }
 
 # Not `[lints] workspace = true`: every Win32 call is an `unsafe fn` in windows-rs, so this crate
