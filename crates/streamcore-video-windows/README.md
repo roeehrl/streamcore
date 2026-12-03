@@ -148,7 +148,8 @@ encoder exists. `win::probe::run` is the bench's full probe, which also times th
   offer is a rule about the desktop, and a host takes that list from the input crate's
   `desktop::running_apps`, capturing each entry's `content` window (the entry's own window,
   except for a legacy app whose taskbar window has no area and shows itself in a window it
-  owns).
+  owns; such an app's content is read again with `desktop::resolve_content` after activating
+  or restoring it).
   - *The picture* is the window as the compositor draws it, frame and client area (the
     rectangle `DWMWA_EXTENDED_FRAME_BOUNDS` reports), without whatever is in front of it. Menus,
     tooltips and dialogs are top-level windows of their own and are not in it.

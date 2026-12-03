@@ -105,7 +105,17 @@ pub struct ForegroundApp {
     pub exe_path: Option<PathBuf>,
     /// The window's title; empty when it has none.
     pub window_title: String,
+    /// The foreground window itself. For a window with an owner (a dialog, or a legacy app's
+    /// main window owned by its taskbar window) this is not the window [`running_apps`] lists:
+    /// compare [`entry`](Self::entry) with [`AppWindow::window`], or this with
+    /// [`AppWindow::content`].
     pub window: WindowId,
+    /// The window [`running_apps`] lists for the foreground window: the window itself when it
+    /// has no owner or asks for a taskbar button of its own (`WS_EX_APPWINDOW`), otherwise the
+    /// last of its chain of owners (`GetAncestor(GA_ROOTOWNER)`): a modal dialog's main window,
+    /// a legacy app's taskbar window. That window may still not be listed (it may be hidden or
+    /// have no title).
+    pub entry: WindowId,
 }
 
 impl ForegroundApp {
@@ -131,7 +141,14 @@ pub struct AppWindow {
     /// [`window_layout`] of, and to place. It is `window` itself, except for an app whose
     /// switcher entry is a window with no area of its own (see [`entry_content`]): then it is
     /// the window that entry owns and shows, and `window` stays the one to [`activate`] (as
-    /// the taskbar does). For such an app [`ForegroundApp::window`] is usually this window.
+    /// the taskbar does).
+    ///
+    /// It is read when the list is taken and is not updated: such an app may show itself in
+    /// another window later (a minimized one hides its main window, and may bring back a
+    /// different one), so call [`resolve_content`] with `window` again after [`activate`] or
+    /// [`restore_window`], before streaming or placing it. For such an app
+    /// [`ForegroundApp::window`] is usually this window and [`ForegroundApp::entry`] is
+    /// `window`.
     pub content: WindowId,
 }
 
@@ -232,9 +249,9 @@ pub struct OwnedWindow {
     pub area: u64,
 }
 
-/// What to list for a window that passes [`is_switcher_window`] but has no area and is not
-/// minimized: the window that shows the app ([`AppWindow::content`]), or `None` to leave the
-/// entry out.
+/// What to list for a window that passes [`is_switcher_window`] but has no area (or, minimized,
+/// had none before: see [`running_apps`]): the window that shows the app
+/// ([`AppWindow::content`]), or `None` to leave the entry out.
 ///
 /// Some apps put their taskbar and Alt+Tab entry on a visible, titled, unowned window of zero
 /// size and show themselves in windows that window owns: Delphi VCL apps built with
@@ -246,11 +263,18 @@ pub struct OwnedWindow {
 /// and it is left out, whatever its styles: a system host keeps such placeholders, some of them
 /// with `WS_EX_APPWINDOW`, and Alt+Tab does not show them.
 ///
+/// A `minimized` entry has hidden the windows it owns (a Delphi app hides its forms when it
+/// minimizes), so for it a hidden window counts too: its content is then the window it will
+/// show again, to stream and place once it is restored.
+///
 /// `owned` is front to back.
-pub fn entry_content(owned: impl IntoIterator<Item = OwnedWindow>) -> Option<WindowId> {
+pub fn entry_content(
+    owned: impl IntoIterator<Item = OwnedWindow>,
+    minimized: bool,
+) -> Option<WindowId> {
     let mut best: Option<OwnedWindow> = None;
     for candidate in owned {
-        if !candidate.shown || candidate.tool || candidate.area == 0 {
+        if (!candidate.shown && !minimized) || candidate.tool || candidate.area == 0 {
             continue;
         }
         if best.is_none_or(|b| candidate.area > b.area) {
@@ -258,6 +282,17 @@ pub fn entry_content(owned: impl IntoIterator<Item = OwnedWindow>) -> Option<Win
         }
     }
     best.map(|content| content.window)
+}
+
+/// Leaves out every entry whose content is another window that is listed itself: a legacy
+/// app's main window that asks for a taskbar button of its own (`WS_EX_APPWINDOW`) is listed
+/// on its own and would be listed again as the content of the empty window that owns it.
+/// Keeps the order.
+pub fn drop_shadowed_entries(apps: Vec<AppWindow>) -> Vec<AppWindow> {
+    let listed: std::collections::HashSet<WindowId> = apps.iter().map(|app| app.window).collect();
+    apps.into_iter()
+        .filter(|app| app.content == app.window || !listed.contains(&app.content))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -442,6 +477,10 @@ pub enum PlacementRefusal {
     NotResizable,
     /// [`rect_space`] found no safe coordinates for this window.
     NoSafeCoordinates,
+    /// The window is placed in logical coordinates (Windows stretches it) and the rectangle
+    /// would take it off the monitor it is on ([`WindowLayout::stays_on_monitor`]): the
+    /// conversion is right on that monitor only.
+    OtherMonitor,
     /// Windows refused the thread DPI context the request is made in.
     ContextRefused,
     /// `SetWindowPos` failed, with this `HRESULT`.
@@ -465,6 +504,8 @@ pub struct WindowLayout {
     /// when it is on none; `GetMonitorInfoW`'s `rcWork`): the monitor less the taskbar and any
     /// docked app bars. For a minimized window, the monitor it was on before.
     pub work_area: TargetRect,
+    /// The whole of that monitor (`rcMonitor`).
+    pub monitor: TargetRect,
     /// That monitor's effective DPI (`GetDpiForMonitor`): 96 at 100 % scaling, 144 at 150 %.
     /// `None` when Windows will not say.
     pub monitor_dpi: Option<u32>,
@@ -494,10 +535,12 @@ pub struct WindowLayout {
     /// caller, so [`restore_window`] and [`set_window_rect`] return false without trying.
     ///
     /// Windows usually will not let a caller below high integrity read an elevated process's
-    /// level at all (its token is refused), so a refusal is taken as a higher level for such a
-    /// caller (see [`outranks_caller`]). That also catches the rare window of another user's
-    /// process in the session, which Windows might have let the caller move. False when the
-    /// level cannot be read for another reason; the request is then made and Windows decides.
+    /// level at all (it opens the process but refuses its token), so a refused token is taken
+    /// as a higher level for such a caller (see [`outranks_caller`]). That also catches the
+    /// rare window of another user's process in the session, which Windows might have let the
+    /// caller move. A process that refuses to be opened at all (hardened access rights) is not
+    /// taken as higher, nor one whose level cannot be read for another reason; the request is
+    /// then made and Windows decides. [`window_integrity`] says which it was.
     pub higher_integrity: bool,
 }
 
@@ -549,20 +592,7 @@ impl WindowLayout {
         let (w, h) = (w.max(1), h.max(1));
         let x = i64::from(self.work_area.x) + (ww - w) / 2;
         let y = i64::from(self.work_area.y) + (wh - h) / 2;
-        // The invisible borders on each side; a frame reported past the outer rectangle (which
-        // Windows does not do) counts as none.
-        let far = |r: &TargetRect| {
-            (
-                i64::from(r.x) + i64::from(r.width),
-                i64::from(r.y) + i64::from(r.height),
-            )
-        };
-        let (outer_right, outer_bottom) = far(&self.outer);
-        let (frame_right, frame_bottom) = far(&self.frame);
-        let left = (i64::from(self.frame.x) - i64::from(self.outer.x)).max(0);
-        let top = (i64::from(self.frame.y) - i64::from(self.outer.y)).max(0);
-        let right = (outer_right - frame_right).max(0);
-        let bottom = (outer_bottom - frame_bottom).max(0);
+        let [left, top, right, bottom] = self.invisible_borders();
         // Every edge must be a coordinate Windows can take.
         let int = |v: i64| i32::try_from(v).ok();
         let (out_x, out_y) = (x - left, y - top);
@@ -577,19 +607,35 @@ impl WindowLayout {
         ))
     }
 
+    /// The invisible borders on each side, `[left, top, right, bottom]`: the difference between
+    /// `outer` and `frame`. A frame reported past the outer rectangle (which Windows does not
+    /// do) counts as none.
+    fn invisible_borders(&self) -> [i64; 4] {
+        let [ol, ot, or, ob] = edges(&self.outer);
+        let [fl, ft, fr, fb] = edges(&self.frame);
+        [
+            (fl - ol).max(0),
+            (ft - ot).max(0),
+            (or - fr).max(0),
+            (ob - fb).max(0),
+        ]
+    }
+
+    /// Whether an outer rectangle for this window keeps it on the monitor it is on now: the
+    /// rectangle less the window's invisible borders lies inside [`monitor`](Self::monitor).
+    /// [`set_window_rect`] refuses any other for a window it places in logical coordinates.
+    pub fn stays_on_monitor(&self, rect: &TargetRect) -> bool {
+        let [bl, bt, br, bb] = self.invisible_borders();
+        let [l, t, r, b] = edges(rect);
+        let [ml, mt, mr, mb] = edges(&self.monitor);
+        l + bl >= ml && t + bt >= mt && r - br <= mr && b - bb <= mb && l + bl < r - br
+    }
+
     /// Whether the outer rectangle is already `rect` to within `tolerance` pixels on every edge.
     /// A host that fits a window each time a client reports its screen checks this first and
     /// leaves a window that is already fitted alone, so nothing nudges it back and forth by a
     /// rounding pixel. 2 is a good tolerance.
     pub fn outer_is_near(&self, rect: &TargetRect, tolerance: u32) -> bool {
-        let edges = |r: &TargetRect| {
-            [
-                i64::from(r.x),
-                i64::from(r.y),
-                i64::from(r.x) + i64::from(r.width),
-                i64::from(r.y) + i64::from(r.height),
-            ]
-        };
         edges(&self.outer)
             .into_iter()
             .zip(edges(rect))
@@ -606,10 +652,27 @@ pub enum IntegrityRead {
     /// The level: the last sub-authority of the token's mandatory label (0x2000 for a standard
     /// user's process, [`HIGH_INTEGRITY`] for an elevated one).
     Level(u32),
-    /// Windows refused the process or its token (`ERROR_ACCESS_DENIED`).
-    Denied,
+    /// Windows refused the process's token (`ERROR_ACCESS_DENIED` from `OpenProcessToken`)
+    /// after opening the process: what a caller below high integrity gets for an elevated
+    /// process.
+    TokenDenied,
+    /// Windows refused to open the process at all (`ERROR_ACCESS_DENIED` from `OpenProcess`
+    /// with `PROCESS_QUERY_LIMITED_INFORMATION`, which it grants across integrity levels): a
+    /// process with hardened access rights, such as a game whose anti-cheat strips them. Says
+    /// nothing about its integrity level.
+    ProcessDenied,
     /// It could not be read for another reason (the process has exited).
     Failed,
+}
+
+/// A rectangle's edges, `[left, top, right, bottom]`, wide enough for any sum.
+fn edges(r: &TargetRect) -> [i64; 4] {
+    [
+        i64::from(r.x),
+        i64::from(r.y),
+        i64::from(r.x) + i64::from(r.width),
+        i64::from(r.y) + i64::from(r.height),
+    ]
 }
 
 /// Whether Windows' integrity rule keeps the caller from changing a window
@@ -617,14 +680,17 @@ pub enum IntegrityRead {
 /// caller's own level:
 ///
 /// - a level read: when it is above the caller's;
-/// - a refusal: when the caller is below [`HIGH_INTEGRITY`] (not elevated), because Windows
-///   refuses such a caller an elevated process's token. An elevated caller is refused only by
-///   processes it may change anyway, or by protected ones, so a refusal says nothing then;
-/// - anything else, or the caller's own level unknown: false, and Windows decides.
+/// - the token refused ([`IntegrityRead::TokenDenied`]): when the caller is below
+///   [`HIGH_INTEGRITY`] (not elevated), because that is how Windows answers such a caller for
+///   an elevated process. An elevated caller is refused only by processes it may change anyway,
+///   or by protected ones, so a refusal says nothing then;
+/// - the process refused ([`IntegrityRead::ProcessDenied`]), anything else, or the caller's own
+///   level unknown: false. The request is made, and if Windows refuses it that comes back from
+///   [`try_set_window_rect`] as [`PlacementRefusal::Rejected`].
 pub fn outranks_caller(window: IntegrityRead, own_level: Option<u32>) -> bool {
     match (window, own_level) {
         (IntegrityRead::Level(window), Some(own)) => window > own,
-        (IntegrityRead::Denied, Some(own)) => own < HIGH_INTEGRITY,
+        (IntegrityRead::TokenDenied, Some(own)) => own < HIGH_INTEGRITY,
         _ => false,
     }
 }
@@ -873,11 +939,19 @@ fn window_process(window: WindowId) -> Option<(u32, Option<PathBuf>)> {
 pub fn foreground_app() -> Option<ForegroundApp> {
     let window = sys::desktop::foreground_window()?;
     let (pid, exe_path) = window_process(window)?;
+    let entry = if !sys::desktop::has_owner(window)
+        || sys::desktop::ex_style(window) & WS_EX_APPWINDOW != 0
+    {
+        window
+    } else {
+        sys::desktop::root_owner(window).unwrap_or(window)
+    };
     Some(ForegroundApp {
         pid,
         exe_path,
         window_title: sys::desktop::window_title(window),
         window,
+        entry,
     })
 }
 
@@ -886,16 +960,17 @@ pub fn foreground_app() -> Option<ForegroundApp> {
 /// [`is_switcher_window`]).
 ///
 /// What that leaves out: the shell's own desktop window ("Program Manager"), windows on other
-/// virtual desktops and suspended packaged apps (both are
-/// cloaked), tool windows, owned dialogs (their owner is listed), windows with no title, a
-/// window that is not minimized, has no area and shows nothing through a window it owns (a
-/// system host's placeholder, which Alt+Tab does not show either; see [`entry_content`] for the
-/// apps whose entry is such a window and is kept), and every window of another session or
-/// desktop. The caller's own windows are listed like any other; filter by [`AppWindow::pid`] to
-/// leave them out.
+/// virtual desktops and suspended packaged apps (both are cloaked), tool windows, owned dialogs
+/// (their owner is listed), windows with no title, a window with no area (or, minimized, none
+/// before it was minimized) that shows nothing through a window it owns (a system host's
+/// placeholder, which Alt+Tab does not show either; see [`entry_content`] for the apps whose
+/// entry is such a window and is kept), such an entry whose content is listed itself (see
+/// [`drop_shadowed_entries`]), and every window of another session or desktop. The caller's own
+/// windows are listed like any other; filter by [`AppWindow::pid`] to leave them out.
 ///
 /// Stream, place and read the bounds of [`AppWindow::content`]; activate
-/// [`AppWindow::window`]. The two differ only for an entry with no area.
+/// [`AppWindow::window`]. The two differ only for an entry with no area, and for those the
+/// content is as of this call: [`resolve_content`] again after activating or restoring one.
 ///
 /// A packaged (UWP) app's window belongs to a shared frame host process. For those the app's own
 /// process is looked up from the window inside the frame, so `pid` and `exe_path` name the app.
@@ -907,7 +982,7 @@ pub fn foreground_app() -> Option<ForegroundApp> {
 pub fn running_apps() -> Vec<AppWindow> {
     let shell = sys::desktop::shell_window();
     let windows = sys::desktop::top_level_windows();
-    windows
+    let apps = windows
         .iter()
         .copied()
         .filter_map(|window| {
@@ -925,13 +1000,7 @@ pub fn running_apps() -> Vec<AppWindow> {
                 return None;
             }
             let minimized = sys::desktop::is_minimized(window);
-            // The last test, and a plain one: no DPI context is changed, because a size that is
-            // zero is zero in every DPI's units.
-            let content = if !minimized && has_no_area(window) {
-                entry_content(owned_by(window, &windows))?
-            } else {
-                window
-            };
+            let content = content_of(window, minimized, &windows)?;
             let (pid, exe_path) = window_process(window)?;
             Some(AppWindow {
                 window,
@@ -942,13 +1011,45 @@ pub fn running_apps() -> Vec<AppWindow> {
                 content,
             })
         })
-        .collect()
+        .collect();
+    drop_shadowed_entries(apps)
 }
 
-/// The window's outer rectangle is empty.
+/// The window that shows the app whose switcher entry is `entry` ([`AppWindow::content`]), read
+/// now: for a host that took [`running_apps`] earlier and has since activated or restored the
+/// entry. `entry` itself for an ordinary window; for an entry with no area, the window it owns
+/// and shows (see [`entry_content`]). `None` for a window that has closed, and for an empty
+/// entry that shows nothing.
 #[cfg(windows)]
-fn has_no_area(window: WindowId) -> bool {
-    sys::desktop::outer_size_unscaled(window).is_some_and(|(w, h)| w <= 0 || h <= 0)
+pub fn resolve_content(entry: WindowId) -> Option<WindowId> {
+    if !sys::desktop::is_window(entry) {
+        return None;
+    }
+    content_of(
+        entry,
+        sys::desktop::is_minimized(entry),
+        &sys::desktop::top_level_windows(),
+    )
+}
+
+/// [`resolve_content`] with the window's state and the top-level windows already read.
+///
+/// An entry is empty when its outer rectangle is, or, minimized, when its normal (restored)
+/// rectangle is: a minimized window's own rectangle is the small one Windows parks it in. Both
+/// are plain reads with no change of DPI context, because a size that is zero is zero in every
+/// DPI's units, and they come after every other test `running_apps` makes.
+#[cfg(windows)]
+fn content_of(window: WindowId, minimized: bool, windows: &[WindowId]) -> Option<WindowId> {
+    let size = if minimized {
+        sys::desktop::normal_size_unscaled(window)
+    } else {
+        sys::desktop::outer_size_unscaled(window)
+    };
+    if size.is_some_and(|(w, h)| w <= 0 || h <= 0) {
+        entry_content(owned_by(window, windows), minimized)
+    } else {
+        Some(window)
+    }
 }
 
 /// The top-level windows `owner` owns, front to back, as [`entry_content`] weighs them.
@@ -1067,6 +1168,7 @@ pub fn window_layout(window: WindowId) -> Option<WindowLayout> {
         outer,
         frame: sys::desktop::frame_bounds(window).map_or(outer, rect),
         work_area: rect(monitor.work),
+        monitor: rect(monitor.bounds),
         monitor_dpi: monitor.dpi,
         dpi_awareness: sys::desktop::window_awareness(window),
         window_dpi: sys::desktop::window_dpi(window),
@@ -1080,6 +1182,15 @@ pub fn window_layout(window: WindowId) -> Option<WindowLayout> {
                 sys::desktop::own_integrity(),
             ),
     })
+}
+
+/// What reading the integrity level of the window's process gives, as
+/// [`WindowLayout::higher_integrity`] weighs it: for diagnosing why a window is or is not taken
+/// as one the caller may not change. `None` for a window that has closed.
+#[cfg(windows)]
+pub fn window_integrity(window: WindowId) -> Option<IntegrityRead> {
+    let pid = sys::desktop::window_process(window)?;
+    Some(sys::desktop::process_integrity(pid))
 }
 
 /// Restores a maximized or minimized window to its normal size and place
@@ -1178,8 +1289,12 @@ pub fn restore_window(window: WindowId) -> bool {
 /// caller's own process, one Windows will not let the caller change
 /// ([`WindowLayout::higher_integrity`]), one that is maximized or minimized
 /// ([`restore_window`] first), one that is not [`resizable`](WindowLayout::resizable) when
-/// `rect` would change its size (moving it is allowed), and a system-aware window
-/// [`rect_space`] finds no safe coordinates for.
+/// `rect` would change its size (moving it is allowed), a system-aware window [`rect_space`]
+/// finds no safe coordinates for, and a window Windows stretches (so placed in logical
+/// coordinates) when `rect` would take it off the monitor it is on: those coordinates are
+/// converted with that monitor's scale, which is wrong on another. Move such a window to
+/// another monitor in two steps, or not at all. A window placed in physical pixels (any window
+/// at 100 %, every per-monitor-aware window) may be moved anywhere.
 ///
 /// The window is read again just before the request, and a window that closed in between is
 /// refused; one that closed in the moment after, and whose handle Windows gave to a new
@@ -1224,6 +1339,9 @@ pub fn try_set_window_rect(window: WindowId, rect: TargetRect) -> Result<(), Pla
         own_system_dpi,
     )
     .ok_or(PlacementRefusal::NoSafeCoordinates)?;
+    if matches!(space, RectSpace::Logical { .. }) && !layout.stays_on_monitor(&rect) {
+        return Err(PlacementRefusal::OtherMonitor);
+    }
     sys::desktop::set_window_rect_async(window, rect, space, !resized)
 }
 
@@ -1692,6 +1810,7 @@ mod tests {
             outer: TargetRect::new(frame.x - 7, frame.y, frame.width + 14, frame.height + 7),
             frame,
             work_area: TargetRect::new(0, 0, 1920, 1032),
+            monitor: TargetRect::new(0, 0, 1920, 1080),
             monitor_dpi: Some(96),
             dpi_awareness: Some(DpiAwareness::PerMonitorAware),
             window_dpi: Some(96),
@@ -1862,22 +1981,27 @@ mod tests {
 
     #[test]
     fn integrity_decides_what_may_be_placed() {
-        use IntegrityRead::{Denied, Failed, Level};
+        use IntegrityRead::{Failed, Level, ProcessDenied, TokenDenied};
         // Medium (0x2000) under high (0x3000): an elevated app, for a caller that is not.
         assert!(outranks_caller(Level(0x3000), Some(0x2000)));
         assert!(!outranks_caller(Level(0x2000), Some(0x2000)));
         assert!(!outranks_caller(Level(0x2000), Some(0x3000)));
         assert!(!outranks_caller(Level(0x1000), Some(0x2000)));
         // An elevated app's token refused to a caller that is not elevated: higher.
-        assert!(outranks_caller(Denied, Some(0x2000)));
-        assert!(outranks_caller(Denied, Some(0x1000)));
+        assert!(outranks_caller(TokenDenied, Some(0x2000)));
+        assert!(outranks_caller(TokenDenied, Some(0x1000)));
         // An elevated caller is refused only what it may change anyway.
-        assert!(!outranks_caller(Denied, Some(HIGH_INTEGRITY)));
-        assert!(!outranks_caller(Denied, Some(0x4000)));
+        assert!(!outranks_caller(TokenDenied, Some(HIGH_INTEGRITY)));
+        assert!(!outranks_caller(TokenDenied, Some(0x4000)));
+        // A process that will not be opened at all (hardened rights, anti-cheat): not taken
+        // as higher, at any caller level; Windows decides on the request itself.
+        for own in [Some(0x1000), Some(0x2000), Some(HIGH_INTEGRITY), None] {
+            assert!(!outranks_caller(ProcessDenied, own));
+        }
         // Unknown: the request is made and Windows decides.
         assert!(!outranks_caller(Failed, Some(0x2000)));
         assert!(!outranks_caller(Level(0x4000), None));
-        assert!(!outranks_caller(Denied, None));
+        assert!(!outranks_caller(TokenDenied, None));
     }
 
     #[test]
@@ -1979,7 +2103,7 @@ mod tests {
         // A legacy app's taskbar window: its main window, not the dialog in front of it.
         let main = owned(0x20, 800 * 600);
         let dialog = owned(0x30, 300 * 200);
-        assert_eq!(entry_content([dialog, main]), Some(main.window));
+        assert_eq!(entry_content([dialog, main], false), Some(main.window));
         // Hidden, cloaked, tool and empty windows do not count.
         let palette = OwnedWindow {
             tool: true,
@@ -1990,24 +2114,88 @@ mod tests {
             ..owned(0x50, 1920 * 1080)
         };
         assert_eq!(
-            entry_content([palette, hidden, owned(0x60, 0), dialog]),
+            entry_content([palette, hidden, owned(0x60, 0), dialog], false),
             Some(dialog.window)
         );
         // Equals: the front-most.
         assert_eq!(
-            entry_content([owned(0x70, 100), owned(0x80, 100)]),
+            entry_content([owned(0x70, 100), owned(0x80, 100)], false),
             Some(WindowId(0x70))
         );
     }
 
     #[test]
+    fn a_minimized_entry_with_no_area_shows_the_window_it_hid() {
+        // Minimized, a legacy app hides its forms: the largest hidden one is the content.
+        let hidden = |window, area| OwnedWindow {
+            shown: false,
+            ..owned(window, area)
+        };
+        let (main, dialog) = (hidden(0x20, 800 * 600), hidden(0x30, 300 * 200));
+        assert_eq!(entry_content([dialog, main], true), Some(main.window));
+        assert_eq!(entry_content([dialog, main], false), None);
+        // Tool windows and windows with no area still do not count.
+        let palette = OwnedWindow {
+            tool: true,
+            ..hidden(0x40, 1920 * 1080)
+        };
+        assert_eq!(entry_content([palette, hidden(0x50, 0)], true), None);
+    }
+
+    fn app(window: isize, content: isize) -> AppWindow {
+        AppWindow {
+            window: WindowId(window),
+            pid: 4,
+            exe_path: None,
+            title: format!("{window:#x}"),
+            minimized: false,
+            content: WindowId(content),
+        }
+    }
+
+    #[test]
+    fn an_entry_whose_content_is_listed_is_dropped() {
+        // 0x10 is an empty taskbar window whose main window 0x20 asks for a button of its own.
+        let apps = vec![
+            app(0x20, 0x20),
+            app(0x10, 0x20),
+            app(0x30, 0x30),
+            app(0x40, 0x50),
+        ];
+        let kept: Vec<_> = drop_shadowed_entries(apps)
+            .into_iter()
+            .map(|a| a.window)
+            .collect();
+        assert_eq!(kept, [WindowId(0x20), WindowId(0x30), WindowId(0x40)]);
+        // Its content not listed: the entry stays.
+        assert_eq!(drop_shadowed_entries(vec![app(0x10, 0x20)]).len(), 1);
+    }
+
+    #[test]
+    fn a_rect_stays_on_the_monitor_without_the_invisible_borders() {
+        // On a 1920 x 1080 monitor whose work area has the taskbar: borders of 7 left, right
+        // and below.
+        let mut layout = placed(TargetRect::new(100, 100, 800, 600));
+        layout.work_area = layout.monitor;
+        let fitted = layout.fit_to_aspect(16, 9).unwrap();
+        // The borders reach past the monitor, the frame does not.
+        assert!(fitted.y + fitted.height > 1080);
+        assert!(layout.stays_on_monitor(&fitted));
+        assert!(layout.stays_on_monitor(&layout.outer));
+        // On the monitor to the right, or across the edge: no.
+        assert!(!layout.stays_on_monitor(&TargetRect::new(1920, 0, 800, 600)));
+        assert!(!layout.stays_on_monitor(&TargetRect::new(1500, 0, 800, 600)));
+        assert!(!layout.stays_on_monitor(&TargetRect::new(-10, 0, 800, 600)));
+    }
+
+    #[test]
     fn an_entry_with_no_area_and_nothing_shown_is_a_placeholder() {
-        assert_eq!(entry_content([]), None);
+        assert_eq!(entry_content([], false), None);
         let hidden = OwnedWindow {
             shown: false,
             ..owned(0x20, 640 * 480)
         };
-        assert_eq!(entry_content([hidden, owned(0x30, 0)]), None);
+        assert_eq!(entry_content([hidden, owned(0x30, 0)], false), None);
     }
 
     #[test]

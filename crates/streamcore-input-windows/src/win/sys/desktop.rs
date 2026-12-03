@@ -47,11 +47,12 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, GetWindowDpiAwarenessContext, MDT_EFFECTIVE_DPI, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetClientRect,
-    GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, InternalGetWindowText, IsHungAppWindow, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, SET_WINDOW_POS_FLAGS, SW_RESTORE, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
+    EnumWindows, FindWindowExW, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
+    GetClassNameW, GetClientRect, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW,
+    GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, InternalGetWindowText,
+    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SET_WINDOW_POS_FLAGS,
+    SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+    SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT,
 };
 use windows::core::{BOOL, PWSTR, w};
 
@@ -291,6 +292,32 @@ pub fn outer_size_unscaled(window: WindowId) -> Option<(i64, i64)> {
     ))
 }
 
+/// The size of the window's normal (restored) rectangle (`GetWindowPlacement`'s
+/// `rcNormalPosition`), in whatever units the calling thread uses, with no change of DPI
+/// context: what a minimized window had before it was minimized. Read without sending the
+/// window a message. `None` for a window that is gone.
+pub fn normal_size_unscaled(window: WindowId) -> Option<(i64, i64)> {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `placement` is a live WINDOWPLACEMENT with its length set, which the call fills;
+    // it fails for a handle that names no window.
+    unsafe { GetWindowPlacement(handle(window), &mut placement) }.ok()?;
+    let rect = placement.rcNormalPosition;
+    Some((
+        i64::from(rect.right) - i64::from(rect.left),
+        i64::from(rect.bottom) - i64::from(rect.top),
+    ))
+}
+
+/// The window at the end of the window's chain of owners (`GetAncestor(GA_ROOTOWNER)`): the
+/// window itself when it has no owner. `None` for a window that is gone.
+pub fn root_owner(window: WindowId) -> Option<WindowId> {
+    // SAFETY: a query on a window handle; null for one that names no window.
+    id(unsafe { GetAncestor(handle(window), GA_ROOTOWNER) })
+}
+
 /// The DPI awareness the window was created with (`GetWindowDpiAwarenessContext`,
 /// `GetAwarenessFromDpiAwarenessContext`), whatever the calling thread's. `None` for a window
 /// that is gone or an awareness Windows does not name.
@@ -351,6 +378,9 @@ pub fn style(window: WindowId) -> u32 {
 /// The monitor a window is on, as [`monitor_of`] reads it.
 #[derive(Debug, Clone, Copy)]
 pub struct MonitorArea {
+    /// The monitor's whole rectangle (`rcMonitor`), as `[left, top, right, bottom]` in physical
+    /// desktop pixels.
+    pub bounds: [i32; 4],
     /// The monitor's work area (`rcWork`: the monitor less the taskbar and docked app bars), as
     /// `[left, top, right, bottom]` in physical desktop pixels.
     pub work: [i32; 4],
@@ -385,8 +415,9 @@ pub fn monitor_of(window: WindowId) -> Option<MonitorArea> {
         let dpi = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
             .ok()
             .and_then(|()| (dpi_x != 0).then_some(dpi_x));
-        let work = info.rcWork;
+        let (work, whole) = (info.rcWork, info.rcMonitor);
         Some(MonitorArea {
+            bounds: [whole.left, whole.top, whole.right, whole.bottom],
             work: [work.left, work.top, work.right, work.bottom],
             dpi,
         })
@@ -480,14 +511,14 @@ pub fn current_process_id() -> u32 {
 
 /// The integrity level of a process's token: the last sub-authority of its mandatory label's
 /// SID (`SECURITY_MANDATORY_MEDIUM_RID` 0x2000 for a standard user's process, `_HIGH_RID`
-/// 0x3000 for an elevated one). [`IntegrityRead::Denied`] when Windows refuses the token
+/// 0x3000 for an elevated one). [`IntegrityRead::TokenDenied`] when Windows refuses the token
 /// (which it does a standard user's process for an elevated one's).
 fn token_integrity(process: HANDLE) -> IntegrityRead {
     let mut token = HANDLE::default();
     // SAFETY: `process` is a process handle the caller holds open (or the current process's
     // pseudo-handle); `token` is a live HANDLE the call writes, closed below.
     if let Err(error) = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } {
-        return read_failure(&error);
+        return read_failure(&error, IntegrityRead::TokenDenied);
     }
     // A TOKEN_MANDATORY_LABEL and its SID: 16 bytes and at most 68. u64s for the alignment.
     let mut buffer = [0u64; 16];
@@ -521,10 +552,10 @@ fn token_integrity(process: HANDLE) -> IntegrityRead {
     level.map_or(IntegrityRead::Failed, IntegrityRead::Level)
 }
 
-/// What a refused open means for reading an integrity level.
-fn read_failure(error: &windows::core::Error) -> IntegrityRead {
+/// What a failed open means for reading an integrity level: `denied` for a refusal.
+fn read_failure(error: &windows::core::Error, denied: IntegrityRead) -> IntegrityRead {
     if error.code() == ERROR_ACCESS_DENIED.to_hresult() {
-        IntegrityRead::Denied
+        denied
     } else {
         IntegrityRead::Failed
     }
@@ -533,12 +564,13 @@ fn read_failure(error: &windows::core::Error) -> IntegrityRead {
 /// The integrity level of a process (see [`token_integrity`]). The process is opened with
 /// `PROCESS_QUERY_LIMITED_INFORMATION`, which Windows grants across integrity levels; its token
 /// with `TOKEN_QUERY`, which it usually does not grant a standard user's process for an elevated
-/// one's ([`IntegrityRead::Denied`]).
+/// one's ([`IntegrityRead::TokenDenied`]). A process whose own access rights are hardened (some
+/// games' anti-cheat) refuses the open itself ([`IntegrityRead::ProcessDenied`]).
 pub fn process_integrity(pid: u32) -> IntegrityRead {
     // SAFETY: opens a process by ID with query-only access; the handle is closed below.
     let process = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
         Ok(process) => process,
-        Err(error) => return read_failure(&error),
+        Err(error) => return read_failure(&error, IntegrityRead::ProcessDenied),
     };
     let level = token_integrity(process);
     // SAFETY: `process` was opened above and is closed exactly once.
@@ -551,7 +583,7 @@ pub fn own_integrity() -> Option<u32> {
     // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no closing.
     match token_integrity(unsafe { GetCurrentProcess() }) {
         IntegrityRead::Level(level) => Some(level),
-        IntegrityRead::Denied | IntegrityRead::Failed => None,
+        _ => None,
     }
 }
 

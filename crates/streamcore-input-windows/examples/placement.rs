@@ -28,12 +28,16 @@
 //! with the highest privileges). `--elevated-target <title>` then, from a process that is not
 //! elevated (it fails at once if it is), finds that window (waiting up to 20 seconds) and checks
 //! that `window_layout` reports it as `higher_integrity` and that `restore_window` and
-//! `set_window_rect` refuse it at once. Its last line is `ELEVATED n passed, m failed`.
+//! `set_window_rect` refuse it at once. It prints which step of reading the window's
+//! integrity Windows refused (`window_integrity`): an elevated window is expected to refuse its
+//! token, not the opening of its process. Its last line is `ELEVATED n passed, m failed`.
 //!
 //! The run also checks `running_apps` with windows of its own: an entry with no area that owns
 //! a shown window (as some legacy apps' taskbar windows do) is listed with that window as its
-//! content, and one with no area that shows nothing is not listed, with `WS_EX_APPWINDOW` or
-//! without. And it opens a DPI-unaware, a system-aware and a per-monitor-aware window in the
+//! content, also while it is minimized with that window hidden, and `resolve_content` finds it
+//! again once restored; one with no area that shows nothing is not listed, with
+//! `WS_EX_APPWINDOW` or without; and one whose main window asks for a taskbar button of its own
+//! is listed once, as that main window. And it opens a DPI-unaware, a system-aware and a per-monitor-aware window in the
 //! second copy and fits each. At 100 % scaling no window is stretched, so all three are placed
 //! in physical pixels; only a scaled monitor exercises the conversion `set_window_rect` does
 //! for the first two. A refused placement prints its reason (`try_set_window_rect`).
@@ -69,11 +73,11 @@ mod placement {
     use std::time::{Duration, Instant};
 
     use streamcore_input_windows::TargetRect;
-    use streamcore_input_windows::desktop::DpiAwareness;
     use streamcore_input_windows::desktop::{
         self, RESTORE_WAIT, WindowId, WindowLayout, restore_window, try_set_window_rect,
         window_layout,
     };
+    use streamcore_input_windows::desktop::{DpiAwareness, IntegrityRead};
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Security::{
         GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
@@ -88,10 +92,10 @@ mod placement {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, IsHungAppWindow, MSG, PM_REMOVE,
-        PeekMessageW, RegisterClassW, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_MINIMIZE, SW_SHOWMAXIMIZED,
-        SW_SHOWNORMAL, ShowWindow, ShowWindowAsync, TranslateMessage, WINDOW_EX_STYLE,
-        WINDOW_STYLE, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED,
-        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
+        PeekMessageW, RegisterClassW, SHOW_WINDOW_CMD, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
+        SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, ShowWindow, ShowWindowAsync, TranslateMessage,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX,
+        WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
     };
     use windows::core::{HSTRING, PCWSTR, w};
 
@@ -315,7 +319,16 @@ mod placement {
     /// The windows of the checks on entries with no area, opened on the calling thread: an
     /// entry with no area owning a main window and a smaller dialog, one with `WS_EX_APPWINDOW`
     /// owning nothing, and one with neither. Gives the entry's and the main window's ids.
-    fn open_empty_entries(tag: &str) -> Option<(WindowId, WindowId)> {
+    /// The imitation legacy app [`open_empty_entries`] opens: its empty taskbar window and the
+    /// two windows that window owns.
+    #[derive(Clone, Copy)]
+    struct LegacyApp {
+        entry: WindowId,
+        main: WindowId,
+        dialog: WindowId,
+    }
+
+    fn open_empty_entries(tag: &str) -> Option<LegacyApp> {
         let entry = open_window_ex(
             &format!("placement {tag} entry"),
             Default::default(),
@@ -332,13 +345,31 @@ mod placement {
             Some(entry),
             (640, 420),
         )?;
-        let _ = open_window_ex(
+        let dialog = open_window_ex(
             &format!("placement {tag} entry dialog"),
             Default::default(),
             WS_POPUP | WS_CAPTION | WS_SYSMENU,
             SW_SHOWNORMAL,
             Some(entry),
             (300, 200),
+        )?;
+        // An empty taskbar window whose main window asks for a button of its own: the main
+        // window is listed, and the empty one not a second time.
+        let shadow = open_window_ex(
+            &format!("placement {tag} shadow entry"),
+            Default::default(),
+            WS_POPUP,
+            SW_SHOWNORMAL,
+            None,
+            (0, 0),
+        )?;
+        let _ = open_window_ex(
+            &format!("placement {tag} shadow main"),
+            WS_EX_APPWINDOW,
+            WS_OVERLAPPEDWINDOW,
+            SW_SHOWNORMAL,
+            Some(shadow),
+            (500, 360),
         )?;
         let _ = open_window_ex(
             &format!("placement {tag} empty app"),
@@ -356,13 +387,41 @@ mod placement {
             None,
             (0, 0),
         )?;
-        Some((window_id(entry)?, window_id(main)?))
+        Some(LegacyApp {
+            entry: window_id(entry)?,
+            main: window_id(main)?,
+            dialog: window_id(dialog)?,
+        })
     }
 
-    fn check_empty_entries(out: &Out, tag: &str, entry: WindowId, main: WindowId) {
+    /// Posts a show command to a window of another thread.
+    fn show_async(window: WindowId, command: SHOW_WINDOW_CMD) {
+        // SAFETY: posts a show command to a window handle; nothing happens for one that is gone.
+        let _ = unsafe { ShowWindowAsync(hwnd(window), command) };
+    }
+
+    /// Waits up to 2 seconds for `done`.
+    fn wait_until(done: impl Fn() -> bool) -> bool {
+        let until = Instant::now() + Duration::from_secs(2);
+        while !done() {
+            if Instant::now() > until {
+                return false;
+            }
+            sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    fn check_empty_entries(out: &Out, tag: &str, legacy: LegacyApp) {
+        let LegacyApp {
+            entry,
+            main,
+            dialog,
+        } = legacy;
         let title = |name: &str| format!("placement {tag} {name}");
         // Waits for the listed ones; the others are then checked against the same list.
         let _ = find(&title("entry"));
+        let _ = find(&title("shadow main"));
 
         let apps = desktop::running_apps();
         let listed = |name: &str| apps.iter().find(|app| app.title == title(name));
@@ -389,6 +448,65 @@ mod placement {
                 || "listed".into(),
             ),
         );
+        out.check(
+            "an empty entry whose content is listed itself is not listed again",
+            match listed("shadow main") {
+                Some(app) => ensure(
+                    app.content == app.window && listed("shadow entry").is_none(),
+                    || format!("{app:?}; shadow entry {:?}", listed("shadow entry")),
+                ),
+                None => Err("the main window is not listed".into()),
+            },
+        );
+        // Minimized as a legacy app minimizes: its forms hidden, its taskbar window iconic.
+        out.check(
+            "a minimized entry with no area resolves to the window it hid",
+            {
+                show_async(main, SW_HIDE);
+                show_async(dialog, SW_HIDE);
+                show_async(entry, SW_MINIMIZE);
+                ensure(
+                    wait_until(|| {
+                        desktop::running_apps()
+                            .iter()
+                            .any(|app| app.window == entry && app.minimized)
+                    }),
+                    || "not listed as minimized".into(),
+                )
+                .and_then(|()| {
+                    let apps = desktop::running_apps();
+                    let app = apps.iter().find(|app| app.window == entry);
+                    out.info(&format!("minimized: {app:?}"));
+                    ensure(app.is_some_and(|app| app.content == main), || {
+                        format!("{app:?}, expected content {main:?}")
+                    })?;
+                    let resolved = desktop::resolve_content(entry);
+                    ensure(resolved == Some(main), || {
+                        format!("resolve_content {resolved:?}")
+                    })
+                })
+            },
+        );
+        out.check("a restored entry resolves to the window it shows again", {
+            show_async(entry, SW_RESTORE);
+            show_async(main, SW_SHOWNORMAL);
+            show_async(dialog, SW_SHOWNORMAL);
+            ensure(
+                wait_until(|| {
+                    window_layout(main).is_some_and(|l| !l.minimized)
+                        && desktop::running_apps()
+                            .iter()
+                            .any(|app| app.window == entry && !app.minimized)
+                }),
+                || "not restored".into(),
+            )
+            .and_then(|()| {
+                let resolved = desktop::resolve_content(entry);
+                ensure(resolved == Some(main), || {
+                    format!("resolve_content {resolved:?}")
+                })
+            })
+        });
     }
 
     fn check_aware(out: &Out, tag: &str) {
@@ -708,6 +826,20 @@ mod placement {
         };
         let layout = window_layout(window);
         out.info(&format!("{layout:?}"));
+        // Which step Windows refused: an elevated target is expected to open and then refuse
+        // its token (TokenDenied), not refuse the open itself (ProcessDenied).
+        let integrity = desktop::window_integrity(window);
+        out.info(&format!("window_integrity {integrity:?}"));
+        out.check(
+            "an elevated window's token is refused, not its process",
+            ensure(
+                matches!(
+                    integrity,
+                    Some(IntegrityRead::TokenDenied | IntegrityRead::Level(_))
+                ),
+                || format!("{integrity:?}"),
+            ),
+        );
         out.check(
             "an elevated window is reported higher_integrity",
             ensure(
@@ -816,7 +948,7 @@ mod placement {
             pump_for(Duration::from_secs(60));
         });
         match own.recv().ok().flatten() {
-            Some((entry, main)) => check_empty_entries(&out, &tag, entry, main),
+            Some(legacy) => check_empty_entries(&out, &tag, legacy),
             None => out.check("windows with no area", Err("could not open them".into())),
         }
         match find(&format!("placement {tag} own")) {
