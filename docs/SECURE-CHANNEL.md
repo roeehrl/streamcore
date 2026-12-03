@@ -143,6 +143,21 @@ at most 64 admitted operations and a three-second caller timeout; cancellation
 releases callers even if the OS lookup returns later. Bonjour resolution is stopped
 on cancellation. Generation guards reject stale dial status and winning channels.
 
+A link-local IPv6 address may name its zone by index or by interface name
+(`[fe80::1%4]:7000` or `[fe80::1%en0]:7000`); both dial and pairing addresses accept
+either. On Apple platforms `TransportTuning::peer_to_peer` sets `SO_RECV_ANYIF` on
+the session and pairing listeners, the sockets they accept, dials and QUIC rebinds,
+as Network.framework's `includePeerToPeer` does, so a host and a device can connect
+over peer-to-peer Wi-Fi (AWDL) with no access point. It is off by default. The host
+listens on `[::]` (which takes IPv4 too), and the application's own discovery
+includes peer-to-peer (`kDNSServiceFlagsIncludeP2P` when registering and browsing);
+StreamCore does no discovery itself.
+The flag is read when each socket is made: a listener, an accepted socket or a dial
+follows the tuning in effect then, and a QUIC rebind follows the process's tuning at
+the rebind, not the one its session started with. Set it once at startup, before the
+first listener or dial, as with the rest of `TransportTuning`; changing it while
+sessions run gives them a mix of sockets with and without the option.
+
 ## Evidence and remaining gates
 
 Local checks cover Rust state isolation, framing, PIN replay/expiry/attempt budgets,

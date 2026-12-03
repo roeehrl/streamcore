@@ -28,8 +28,9 @@ hmac.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
-# Not `[lints] workspace = true`: `TCP_NOTSENT_LOWAT` needs one `setsockopt` call
-# that neither std nor socket2 offers on Apple platforms. As in
+# Not `[lints] workspace = true`: `TCP_NOTSENT_LOWAT` and `SO_RECV_ANYIF` need
+# `setsockopt` calls that neither std nor socket2 offers on Apple platforms, and an
+# interface name in a scoped address needs `if_nametoindex`. As in
 # streamcore-input-ffi, unsafe stays denied crate-wide and is allowed only in
 # `src/sockopt.rs`, with a SAFETY comment.
 [lints.rust]

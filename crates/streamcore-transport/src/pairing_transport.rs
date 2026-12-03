@@ -6,6 +6,7 @@ use crate::{
     pairing::{PairingClient, PairingWindow},
     runtime,
     transport::{PipeHandle, PipeIo, PipeOutcome},
+    tuning::transport_tuning,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -327,6 +328,11 @@ async fn open_service(
         )
         .await
         .map_err(|_| PairingNetworkError::Network)?;
+        let peer_to_peer = transport_tuning().peer_to_peer;
+        if peer_to_peer {
+            crate::sockopt::set_receive_any_interface(&listener)
+                .map_err(|_| PairingNetworkError::Network)?;
+        }
         let address = listener
             .local_addr()
             .map_err(|_| PairingNetworkError::Network)?
@@ -339,7 +345,11 @@ async fn open_service(
             closed: closed.clone(),
         };
         let task = tokio::spawn(async move {
-            let _ = tokio::time::timeout(lifetime, serve(listener, offered, &guard, sender)).await;
+            let _ = tokio::time::timeout(
+                lifetime,
+                serve(listener, offered, &guard, sender, peer_to_peer),
+            )
+            .await;
         });
         Ok(Arc::new(PairingService {
             window,
@@ -360,6 +370,7 @@ async fn serve(
     mut pipes: mpsc::Receiver<OfferedPipe>,
     guard: &CloseWindow,
     sender: mpsc::Sender<Arc<PendingPairing>>,
+    peer_to_peer: bool,
 ) {
     let mut tasks = JoinSet::new();
     // Counted apart from the socket's exchanges: a pipe may idle for the
@@ -379,6 +390,11 @@ async fn serve(
             }
             accepted = listener.accept(), if tasks.len() < MAX_CONNECTIONS => {
                 let Ok((stream, _)) = accepted else { break };
+                // An accepted socket may not inherit the listener's option.
+                if peer_to_peer && crate::sockopt::set_receive_any_interface(&stream).is_err()
+                {
+                    continue;
+                }
                 let window = guard.window.clone();
                 let closed = guard.closed.clone();
                 let sender = sender.clone();
@@ -649,9 +665,9 @@ async fn pairing_path(
     }
     let mut paths = Vec::new();
     for address in addresses {
-        let address: SocketAddr = address
-            .parse()
-            .map_err(|_| PairingNetworkError::InvalidMessage)?;
+        // A link-local address's zone may be an index or an interface name.
+        let address = crate::sockopt::parse_socket_addr(&address)
+            .ok_or(PairingNetworkError::InvalidMessage)?;
         if address.port() == 0 || address.ip().is_unspecified() || address.ip().is_multicast() {
             return Err(PairingNetworkError::InvalidMessage);
         }
@@ -659,13 +675,14 @@ async fn pairing_path(
             paths.push(address);
         }
     }
+    let peer_to_peer = transport_tuning().peer_to_peer;
     let mut attempts = JoinSet::new();
     for (index, address) in paths.into_iter().enumerate() {
         let expected = invitation_fingerprint.clone();
         attempts.spawn(async move {
             tokio::time::sleep(Duration::from_millis(index as u64 * 100)).await;
             tokio::time::timeout(PATH_TIMEOUT, async move {
-                let mut stream = TcpStream::connect(address)
+                let mut stream = crate::sockopt::connect_tcp(address, peer_to_peer)
                     .await
                     .map_err(|_| PairingNetworkError::Network)?;
                 let Message::Hello {

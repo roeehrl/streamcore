@@ -78,6 +78,18 @@ pub struct TransportTuning {
     /// first byte before the listener closes it. `None`: 60 s.
     #[uniffi(default = None)]
     pub pipe_idle_limit_ms: Option<u32>,
+    /// Peer-to-peer Wi-Fi on Apple platforms (AWDL), as Network.framework's
+    /// `includePeerToPeer`: session and pairing listeners, the sockets they
+    /// accept, dials and QUIC rebinds also receive on the interfaces the system
+    /// keeps for it (`SO_RECV_ANYIF`), so a host and a device with no access
+    /// point between them can connect over link-local IPv6. The listener must be
+    /// bound to an IPv6 address (`[::]` takes IPv4 too). The interface carries
+    /// traffic only while discovery includes peer-to-peer
+    /// (`kDNSServiceFlagsIncludeP2P` on the host's registration and the device's
+    /// browse); that discovery is the application's. Off by default, as in
+    /// Network.framework; ignored on other platforms.
+    #[uniffi(default = false)]
+    pub peer_to_peer: bool,
 }
 
 static TUNING: Mutex<TransportTuning> = Mutex::new(TransportTuning {
@@ -94,10 +106,13 @@ static TUNING: Mutex<TransportTuning> = Mutex::new(TransportTuning {
     pipe_dead_after_ms: None,
     pipe_pong_deadline_ms: None,
     pipe_idle_limit_ms: None,
+    peer_to_peer: false,
 });
 
 /// Replaces the process's transport tuning. Listeners and dials started later,
-/// and channels created later, use it; existing ones keep theirs.
+/// and channels created later, use it; existing ones keep theirs, except that a
+/// QUIC rebind makes its new socket with the `peer_to_peer` in effect at the
+/// rebind. Set it once at startup.
 #[uniffi::export]
 pub fn set_transport_tuning(tuning: TransportTuning) {
     if let Ok(mut current) = TUNING.lock() {
@@ -132,6 +147,7 @@ pub fn candidate_transport_tuning() -> TransportTuning {
         pipe_dead_after_ms: None,
         pipe_pong_deadline_ms: None,
         pipe_idle_limit_ms: None,
+        peer_to_peer: false,
     }
 }
 
