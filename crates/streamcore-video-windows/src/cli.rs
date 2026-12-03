@@ -1,5 +1,6 @@
 //! Command line of `streamcore-video-windows-bench`.
 
+use crate::capture_fallback::{CaptureChoice, InjectedWgcFailure};
 use crate::software::EncoderChoice;
 
 pub const USAGE: &str = "\
@@ -66,6 +67,12 @@ options:
                              test: every hardware encoder create fails with HRESULT (hex) instead,
                              in the first N create rounds (default every round; a create that
                              retries uses two, and the bench's probe creates once before the stream)
+  --capture auto|wgc|dxgi    bench: how a display is captured: WGC, then Desktop Duplication where WGC
+                             is not supported, fails or delivers no frame (default, as streams do),
+                             WGC only, or Desktop Duplication only (measures that fallback on any PC;
+                             it needs the display on the stream's adapter). A window is WGC only
+  --fail-wgc HRESULT|frames  test: every WGC capture fails to start with HRESULT (hex), or starts and
+                             delivers no frame (`frames`), so the fallback takes over
   --json PATH                also write the report as JSON
 ";
 
@@ -147,6 +154,10 @@ pub struct Options {
     pub low_latency: bool,
     /// `--fail-hardware`: the injected `HRESULT` and the rounds it applies to (`None`: all).
     pub fail_hardware: Option<(u32, Option<u32>)>,
+    /// `--capture`: the capture methods a display may use.
+    pub capture: CaptureChoice,
+    /// `--fail-wgc`: the failure injected into WGC.
+    pub fail_wgc: Option<InjectedWgcFailure>,
     pub json: Option<String>,
 }
 
@@ -182,6 +193,8 @@ impl Options {
             drain: false,
             low_latency: true,
             fail_hardware: None,
+            capture: CaptureChoice::Auto,
+            fail_wgc: None,
             json: None,
         }
     }
@@ -208,6 +221,12 @@ fn fail_hardware(v: &str) -> Option<(u32, Option<u32>)> {
     let hex = code.trim_start_matches("0x").trim_start_matches("0X");
     let code = u32::from_str_radix(hex, 16).ok().filter(|&c| c != 0)?;
     Some((code, rounds))
+}
+
+/// An `HRESULT` in hex, with or without `0x`; never 0 (success).
+fn hresult(v: &str) -> Option<u32> {
+    let hex = v.trim_start_matches("0x").trim_start_matches("0X");
+    u32::from_str_radix(hex, 16).ok().filter(|&c| c != 0)
 }
 
 fn num<T: std::str::FromStr>(flag: &str, v: Option<String>) -> Result<T, String> {
@@ -407,9 +426,29 @@ pub fn parse(args: Vec<String>) -> Result<Options, String> {
                 o.fail_hardware =
                     Some(fail_hardware(&v).ok_or(format!("--fail-hardware: bad value {v}"))?);
             }
+            "--capture" => {
+                o.capture = match it.next().as_deref() {
+                    Some("auto") => CaptureChoice::Auto,
+                    Some("wgc") => CaptureChoice::Wgc,
+                    Some("dxgi") => CaptureChoice::DesktopDuplication,
+                    other => return Err(format!("--capture: bad value {other:?}")),
+                }
+            }
+            "--fail-wgc" => {
+                let v = it.next().ok_or("--fail-wgc needs a value")?;
+                o.fail_wgc = Some(match v.as_str() {
+                    "frames" => InjectedWgcFailure::NoFrames,
+                    code => InjectedWgcFailure::Start(
+                        hresult(code).ok_or(format!("--fail-wgc: bad value {v}"))?,
+                    ),
+                });
+            }
             "--json" => o.json = Some(it.next().ok_or("--json needs a path")?),
             other => return Err(format!("unknown option {other}")),
         }
+    }
+    if o.window.is_some() && !crate::capture_fallback::window_allowed(o.capture) {
+        return Err("--window captures with WGC only: leave out --capture or use auto|wgc".into());
     }
     if !(o.seconds > 0.0 && o.warmup >= 0.0) {
         return Err("--seconds must be > 0 and --warmup >= 0".into());
@@ -525,6 +564,43 @@ mod tests {
             "probe --fail-hardware 0x80004005:0",
             "probe --fail-hardware nothex",
             "probe --fail-hardware",
+        ] {
+            assert!(parse(args(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn capture() {
+        let o = parse(args("bench")).unwrap();
+        assert_eq!((o.capture, o.fail_wgc), (CaptureChoice::Auto, None));
+        for (value, choice) in [
+            ("auto", CaptureChoice::Auto),
+            ("wgc", CaptureChoice::Wgc),
+            ("dxgi", CaptureChoice::DesktopDuplication),
+        ] {
+            let o = parse(args(&format!("bench --capture {value}"))).unwrap();
+            assert_eq!(o.capture, choice, "{value}");
+        }
+        assert_eq!(
+            parse(args("bench --fail-wgc 0x80004005")).unwrap().fail_wgc,
+            Some(InjectedWgcFailure::Start(0x8000_4005))
+        );
+        assert_eq!(
+            parse(args("bench --fail-wgc 887A0004")).unwrap().fail_wgc,
+            Some(InjectedWgcFailure::Start(0x887A_0004))
+        );
+        assert_eq!(
+            parse(args("bench --fail-wgc frames")).unwrap().fail_wgc,
+            Some(InjectedWgcFailure::NoFrames)
+        );
+        assert!(parse(args("bench --window Notepad --capture wgc")).is_ok());
+        for bad in [
+            "bench --capture",
+            "bench --capture cpu",
+            "bench --fail-wgc",
+            "bench --fail-wgc 0",
+            "bench --fail-wgc soon",
+            "bench --window Notepad --capture dxgi",
         ] {
             assert!(parse(args(bad)).is_err(), "{bad}");
         }
