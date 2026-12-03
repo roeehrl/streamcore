@@ -15,10 +15,12 @@ use streamcore_input::{
     PencilSample, PointerKind, StrokeButton, TextMessage,
 };
 
+use crate::desktop::WindowId;
 use crate::event::{
     ClickEvent, Feedback, FeedbackSink, InputEvent, PanDragEvent, PenEvent, ScrollEvent,
     TouchEvent, UnavailableKey, ZoomEvent, text_units,
 };
+use crate::foreground::{Activation, ForwardRequest};
 use crate::geometry::{self, TargetRect, VirtualScreen, ZoomNotches};
 use crate::keys;
 use crate::layout::{self, HostKeyState, KeyLayout, KeyStroke, ShortcutPlan, TextStep};
@@ -92,6 +94,14 @@ pub trait Backend {
     fn keyboard_state(&self) -> HostKeyState;
     /// The system's keyboard delay (0 to 3) and speed (0 to 31) settings.
     fn key_repeat_settings(&self) -> (u32, u32);
+    /// Brings a window to the foreground for [`Injector::bring_forward`], after the engine has
+    /// sent what it sends first (see there). A backend that cannot answers
+    /// [`Activation::Refused`], which is what this default does.
+    ///
+    /// [`Injector::bring_forward`]: crate::Injector::bring_forward
+    fn bring_forward(&mut self, _window: WindowId) -> Activation {
+        Activation::Refused
+    }
 }
 
 /// The modifier keys in pressing order, as (modifier bit, left key, right key). Command is the
@@ -177,6 +187,9 @@ enum KeyJob {
     Tap(HostKey),
     Shortcut(KeyShortcutMessage),
     Text(TextMessage),
+    /// Bring a window forward: a key job, so it never lands between the down and the up of a
+    /// paced key, and never ahead of a key event posted before it.
+    BringForward(ForwardRequest),
 }
 
 pub(crate) struct Engine<B: Backend> {
@@ -252,6 +265,13 @@ impl<B: Backend> Engine<B> {
                 self.jobs.push_back(KeyJob::Text(message));
             }
         }
+        self.tick(now);
+    }
+
+    /// Takes a request to bring a window forward at `now`. It waits behind the key events
+    /// already waiting, as a key event would.
+    pub(crate) fn bring_forward(&mut self, request: ForwardRequest, now: u64) {
+        self.jobs.push_back(KeyJob::BringForward(request));
         self.tick(now);
     }
 
@@ -662,6 +682,7 @@ impl<B: Backend> Engine<B> {
                         self.text_typing = units;
                         self.type_text(&message.text, message.replace_before);
                     }
+                    Some(KeyJob::BringForward(request)) => self.forward(&request),
                     None => return,
                 }
             }
@@ -815,6 +836,36 @@ impl<B: Backend> Engine<B> {
         self.send(&ops);
     }
 
+    /// Brings a window forward. Unless the client holds Alt, the masked Alt tap
+    /// ([`keys::MASKED_ALT_TAP`]) goes first, in one batch: an Alt press is input Windows counts
+    /// for the foreground rule, and the mask key keeps the release from opening a menu bar. Alt
+    /// already held by the client has done that, and tapping it would release the client's Alt.
+    /// The backend does the rest. A request withdrawn by its caller does nothing.
+    fn forward(&mut self, request: &ForwardRequest) {
+        if !request.ticket.start() {
+            return;
+        }
+        if self.keyboard.all_modifiers() & OPTION == 0 {
+            let mut ops = Vec::new();
+            for (vk, up) in keys::MASKED_ALT_TAP {
+                if vk == keys::VK_MENU {
+                    self.add_key(&mut ops, HID_LEFT_OPTION, !up);
+                } else {
+                    ops.push(SendOp::Key {
+                        vk,
+                        scan: 0,
+                        extended: false,
+                        scan_only: false,
+                        up,
+                    });
+                }
+            }
+            self.send(&ops);
+        }
+        let outcome = self.backend.bring_forward(request.window);
+        request.ticket.finish(outcome);
+    }
+
     /// Queues text one character at a time: each goes down, stays down, comes up, and the next
     /// waits (see [`crate::pacer`] for why a burst loses characters).
     fn type_text(&mut self, text: &str, replace_before: u32) {
@@ -934,6 +985,7 @@ pub(crate) mod testing {
             pen_flags: u32,
         },
         Touch(u32, Contacts),
+        BringForward(WindowId),
     }
 
     pub(crate) type Calls = Arc<Mutex<Vec<Call>>>;
@@ -950,6 +1002,8 @@ pub(crate) mod testing {
         /// When set, every `send` stays inside the call until a token arrives or the sender is
         /// dropped: an injection thread stuck in Windows.
         pub gate: Option<std::sync::mpsc::Receiver<()>>,
+        /// What `bring_forward` answers.
+        pub forward: Activation,
     }
 
     impl FakeBackend {
@@ -963,6 +1017,7 @@ pub(crate) mod testing {
                 layout: FakeLayout::us,
                 state: HostKeyState::default(),
                 gate: None,
+                forward: Activation::Activated { restored: false },
             }
         }
 
@@ -1041,6 +1096,11 @@ pub(crate) mod testing {
 
         fn key_repeat_settings(&self) -> (u32, u32) {
             (0, 31)
+        }
+
+        fn bring_forward(&mut self, window: WindowId) -> Activation {
+            self.record(Call::BringForward(window));
+            self.forward
         }
     }
 }

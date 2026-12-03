@@ -2,9 +2,12 @@
 //! pen and touch, and the focused window's keyboard layout. Safe code; the calls themselves are
 //! in `sys`.
 
+mod activation;
 pub(crate) mod sys;
 
+use crate::desktop::WindowId;
 use crate::engine::{Backend, SendOp};
+use crate::foreground::Activation;
 use crate::geometry::VirtualScreen;
 use crate::layout::{HostKeyState, KeyLayout};
 use crate::pen::PenFrame;
@@ -84,5 +87,9 @@ impl Backend for Win32Backend {
 
     fn key_repeat_settings(&self) -> (u32, u32) {
         sys::input::key_repeat_settings()
+    }
+
+    fn bring_forward(&mut self, window: WindowId) -> Activation {
+        activation::bring_forward(window)
     }
 }

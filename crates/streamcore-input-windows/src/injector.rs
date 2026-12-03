@@ -6,10 +6,12 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::desktop::WindowId;
 use crate::engine::{Backend, Engine};
 use crate::event::{Feedback, FeedbackSink, InjectError, InputEvent, RevokeReason, text_units};
+use crate::foreground::{Activation, ForwardRequest, Ticket, Waited};
 use crate::lease::LeaseTable;
-use crate::queue::{Admission, Inbox};
+use crate::queue::{Admission, Inbox, Work};
 
 /// What this computer can inject. It is read once, when the injector starts, and does not change
 /// afterwards: an injector started where the devices could not be created keeps saying so.
@@ -276,6 +278,86 @@ impl Injector {
         }
     }
 
+    /// Brings a window to the foreground, past Windows' foreground lock, on the injection thread
+    /// and in order with the input posted before it. Waits up to `timeout` for the outcome.
+    ///
+    /// **Why here and not [`desktop::activate`](crate::desktop::activate).** Windows lets a
+    /// process in the background set the foreground window only when it has just seen input,
+    /// such as an Alt press. That press is injected input: it belongs to whoever holds the lease,
+    /// must not land between a key's down and up, and must not release an Alt the client holds.
+    /// So it is done here, on the injection thread, as one more step of the lease holder's input.
+    ///
+    /// **What it does**, when its turn comes (after the events and key jobs posted before it,
+    /// paced text included, and never between a paced key's down and up):
+    ///
+    /// 1. Unless the client holds Alt, the masked Alt tap
+    ///    ([`MASKED_ALT_TAP`](crate::keys::MASKED_ALT_TAP)) in one `SendInput` batch: Alt down,
+    ///    an unassigned key down and up, Alt up. The unassigned key keeps the Alt release from
+    ///    opening the menu bar of the app that gets it.
+    /// 2. `Gone` for a window that has closed; `Refused` for one that is hidden or not responding
+    ///    (`IsHungAppWindow`), so a hung app cannot stall the injection thread.
+    /// 3. The injection thread's input is attached (`AttachThreadInput`) to the target window's
+    ///    thread and to the foreground window's thread (unless that window is not responding),
+    ///    then `SetForegroundWindow`, then both are detached again, whatever happened.
+    /// 4. Only if Windows agreed: the window is raised to the top of the Z order and, if it is
+    ///    minimized, restored, both posted (`SetWindowPos` with `SWP_ASYNCWINDOWPOS`,
+    ///    `ShowWindowAsync(SW_RESTORE)`), so the injection thread never waits for the window's
+    ///    thread. A refusal therefore changes no window: a minimized one stays minimized, as with
+    ///    `activate`.
+    ///
+    /// No system setting is changed (`SPI_SETFOREGROUNDLOCKTIMEOUT` is left alone), and nothing
+    /// is left held or attached.
+    ///
+    /// **The answer.** [`Activation::Activated`] when Windows agreed (the change of foreground is
+    /// the target's to complete, and a restore is posted, not awaited: read
+    /// [`foreground_app`](crate::desktop::foreground_app) to confirm); [`Activation::Refused`] and
+    /// [`Activation::Gone`] as above; [`Activation::TimedOut`] when its turn did not come within
+    /// `timeout` (the request is then withdrawn and never runs late, unless it had already
+    /// begun). Waiting behind a long text can take seconds, so pick `timeout` with that in mind.
+    ///
+    /// **Errors**, as for [`inject`](Self::inject): [`InjectError::StaleLease`] when the lease is
+    /// not current, or was ended before the request's turn came (nothing was done);
+    /// [`InjectError::Stopped`] when the injection thread has stopped; [`InjectError::Dropped`]
+    /// when the queue was full, or the request was discarded before its turn by
+    /// [`release_all`](Self::release_all) (nothing was done, and the lease is still good).
+    ///
+    /// Not on a backend that cannot bring windows forward: [`Backend::bring_forward`] answers
+    /// `Refused` there.
+    pub fn bring_forward(
+        &self,
+        window: WindowId,
+        lease: &InputLease,
+        timeout: Duration,
+    ) -> Result<Activation, InjectError> {
+        let ticket = Ticket::new();
+        {
+            let mut state = self.shared.lock();
+            if !Arc::ptr_eq(&self.shared, &lease.shared)
+                || !state.leases.is_current(lease.generation)
+            {
+                return Err(InjectError::StaleLease);
+            }
+            if state.stopped {
+                return Err(InjectError::Stopped);
+            }
+            let busy = state.busy;
+            let request = ForwardRequest {
+                window,
+                ticket: ticket.clone(),
+            };
+            match state.inbox.admit_forward(request, busy) {
+                Admission::Queued => self.shared.work.notify_one(),
+                _ => return Err(InjectError::Dropped),
+            }
+        }
+        match ticket.wait(timeout) {
+            Waited::Done(outcome) => Ok(outcome),
+            Waited::Discarded if !lease.is_current() => Err(InjectError::StaleLease),
+            Waited::Discarded if self.shared.lock().stopped => Err(InjectError::Stopped),
+            Waited::Discarded => Err(InjectError::Dropped),
+        }
+    }
+
     /// Ends whichever lease is live. The holder's lease is stale as soon as this returns: what
     /// it had queued is discarded, and the injection thread releases everything held (every key,
     /// mouse button, touch and pen contact) as its next step. The call does not wait for that.
@@ -368,14 +450,17 @@ fn run<B: Backend>(mut engine: Engine<B>, shared: &Shared) {
             drop(state);
             engine.report(Feedback::LeaseRevoked(reason));
             state = shared.lock();
-        } else if let Some(event) = state.inbox.take() {
+        } else if let Some(work) = state.inbox.take() {
             // In the thread's hands now: it counts as busy until the engine has it.
             state.busy.0 += 1;
-            if let InputEvent::Text(message) = &event {
+            if let Work::Event(InputEvent::Text(message)) = &work {
                 state.busy.1 += text_units(message);
             }
             drop(state);
-            engine.handle(event, now());
+            match work {
+                Work::Event(event) => engine.handle(event, now()),
+                Work::BringForward(request) => engine.bring_forward(request, now()),
+            }
             state = shared.lock();
         } else if state.closed {
             break;
@@ -971,5 +1056,239 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .expect("feedback");
         assert!(matches!(heard, Feedback::KeyUnavailable(_)));
+    }
+
+    const WINDOW: WindowId = WindowId(0x2A);
+
+    /// What the backend was asked, as `SendInput` batches of (virtual key, is key-up) and
+    /// windows brought forward.
+    #[derive(Debug, PartialEq)]
+    enum Step {
+        Keys(Vec<(u16, bool)>),
+        Forward(WindowId),
+    }
+
+    fn steps(calls: &Calls) -> Vec<Step> {
+        let calls = calls.lock().expect("calls");
+        calls
+            .iter()
+            .filter_map(|call| match call {
+                Call::Send(ops) => Some(Step::Keys(
+                    ops.iter()
+                        .filter_map(|op| match *op {
+                            SendOp::Key { vk, up, .. } => Some((vk, up)),
+                            _ => None,
+                        })
+                        .collect(),
+                )),
+                Call::BringForward(window) => Some(Step::Forward(*window)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn masked_alt_tap() -> Step {
+        Step::Keys(crate::keys::MASKED_ALT_TAP.to_vec())
+    }
+
+    #[test]
+    fn a_window_is_brought_forward_after_the_input_before_it_with_the_alt_tap_first() {
+        let calls = Calls::default();
+        let injector = injector(&calls);
+        let lease = injector.lease().expect("free");
+        // Paced text: each key goes down, stays down a while and comes up.
+        injector.inject(text(2), &lease).expect("current");
+        assert_eq!(
+            injector.bring_forward(WINDOW, &lease, WAIT),
+            Ok(Activation::Activated { restored: false })
+        );
+        assert_eq!(
+            steps(&calls),
+            [
+                Step::Keys(vec![(A, false)]),
+                Step::Keys(vec![(A, true)]),
+                Step::Keys(vec![(A, false)]),
+                Step::Keys(vec![(A, true)]),
+                masked_alt_tap(),
+                Step::Forward(WINDOW),
+            ]
+        );
+        // The Alt is the left Alt key, as the client's own would be.
+        let calls_now = calls.lock().expect("calls").clone();
+        let Some(Call::Send(tap)) = calls_now.iter().rev().nth(1) else {
+            panic!("no tap: {calls_now:?}");
+        };
+        assert!(matches!(
+            tap[0],
+            SendOp::Key {
+                vk: 0x12,
+                scan: 0x38,
+                extended: false,
+                up: false,
+                ..
+            }
+        ));
+        // Nothing is left held, and the lease carries on.
+        assert!(lease.is_current());
+        assert_eq!(injector.inject(key_down(0x05), &lease), Ok(()));
+    }
+
+    #[test]
+    fn the_backends_answer_comes_back() {
+        for answer in [
+            Activation::Activated { restored: true },
+            Activation::Refused,
+            Activation::Gone,
+        ] {
+            let calls = Calls::default();
+            let for_backend = calls.clone();
+            let injector = Injector::with_backend(
+                move || {
+                    let mut backend = FakeBackend::new(for_backend);
+                    backend.forward = answer;
+                    backend
+                },
+                |_| {},
+            )
+            .expect("starts");
+            let lease = injector.lease().expect("free");
+            assert_eq!(injector.bring_forward(WINDOW, &lease, WAIT), Ok(answer));
+        }
+    }
+
+    #[test]
+    fn an_alt_the_client_holds_is_not_tapped_again() {
+        let calls = Calls::default();
+        let injector = injector(&calls);
+        let lease = injector.lease().expect("free");
+        // The left Alt key, held by the client.
+        hold(&injector, &lease, &calls, 0xE2);
+        assert_eq!(
+            injector.bring_forward(WINDOW, &lease, WAIT),
+            Ok(Activation::Activated { restored: false })
+        );
+        assert_eq!(
+            steps(&calls),
+            [Step::Keys(vec![(0x12, false)]), Step::Forward(WINDOW)],
+            "the client's Alt stays down"
+        );
+    }
+
+    #[test]
+    fn a_stale_lease_brings_nothing_forward() {
+        let calls = Calls::default();
+        let other = injector(&Calls::default());
+        let injector = injector(&calls);
+        let lease = injector.lease().expect("free");
+        lease.revoke();
+        assert_eq!(
+            injector.bring_forward(WINDOW, &lease, WAIT),
+            Err(InjectError::StaleLease)
+        );
+        let foreign = other.lease().expect("free");
+        assert_eq!(
+            injector.bring_forward(WINDOW, &foreign, WAIT),
+            Err(InjectError::StaleLease)
+        );
+        assert!(injector.release_all_and_wait(WAIT));
+        assert!(steps(&calls).is_empty());
+    }
+
+    /// An injector whose thread stays inside its next `SendInput` until `open` is dropped.
+    fn gated_injector(calls: &Calls) -> (Injector, mpsc::Sender<()>) {
+        let (open, gate) = mpsc::channel::<()>();
+        let for_backend = calls.clone();
+        let injector = Injector::with_backend(
+            move || {
+                let mut backend = FakeBackend::new(for_backend);
+                backend.gate = Some(gate);
+                backend
+            },
+            |_| {},
+        )
+        .expect("starts");
+        (injector, open)
+    }
+
+    #[test]
+    fn a_request_whose_turn_does_not_come_in_time_is_withdrawn_and_never_runs() {
+        let calls = Calls::default();
+        let (injector, open) = gated_injector(&calls);
+        let lease = injector.lease().expect("free");
+        hold(&injector, &lease, &calls, 0x04);
+        assert_eq!(
+            injector.bring_forward(WINDOW, &lease, Duration::from_millis(30)),
+            Ok(Activation::TimedOut { started: false })
+        );
+        drop(open);
+        // The thread takes the withdrawn request and does nothing with it.
+        injector.inject(key_down(0x05), &lease).expect("current");
+        wait_for("the next key", || keys(&calls).len() == 2);
+        assert_eq!(
+            steps(&calls),
+            [Step::Keys(vec![(A, false)]), Step::Keys(vec![(B, false)])]
+        );
+    }
+
+    /// Calls `bring_forward` on another thread and returns once the request is queued.
+    fn queued_request<'scope>(
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        injector: &'scope Injector,
+        lease: &'scope InputLease,
+    ) -> std::thread::ScopedJoinHandle<'scope, Result<Activation, InjectError>> {
+        let caller = scope.spawn(move || injector.bring_forward(WINDOW, lease, WAIT));
+        wait_for("the request to be queued", || {
+            !injector.shared.lock().inbox.is_empty()
+        });
+        caller
+    }
+
+    #[test]
+    fn a_request_discarded_before_its_turn_says_why() {
+        // By a revoke: the lease is stale.
+        let calls = Calls::default();
+        let (injector, open) = gated_injector(&calls);
+        let lease = injector.lease().expect("free");
+        hold(&injector, &lease, &calls, 0x04);
+        std::thread::scope(|scope| {
+            let caller = queued_request(scope, &injector, &lease);
+            lease.revoke();
+            assert_eq!(caller.join().expect("caller"), Err(InjectError::StaleLease));
+        });
+        drop(open);
+        assert!(injector.release_all_and_wait(WAIT));
+        assert!(!steps(&calls).contains(&Step::Forward(WINDOW)));
+
+        // By a release that keeps the lease: dropped.
+        let calls = Calls::default();
+        let (injector, open) = gated_injector(&calls);
+        let lease = injector.lease().expect("free");
+        hold(&injector, &lease, &calls, 0x04);
+        std::thread::scope(|scope| {
+            let caller = queued_request(scope, &injector, &lease);
+            injector.release_all();
+            assert_eq!(caller.join().expect("caller"), Err(InjectError::Dropped));
+        });
+        drop(open);
+        assert!(injector.release_all_and_wait(WAIT));
+        assert!(lease.is_current());
+        assert!(!steps(&calls).contains(&Step::Forward(WINDOW)));
+    }
+
+    #[test]
+    fn a_full_queue_drops_the_request_and_keeps_the_lease() {
+        let calls = Calls::default();
+        let (injector, open) = gated_injector(&calls);
+        let lease = injector.lease().expect("free");
+        hold(&injector, &lease, &calls, 0x04);
+        for _ in 1..crate::MAX_PENDING_OPERATIONS {
+            injector.inject(key_down(0x05), &lease).expect("room");
+        }
+        assert_eq!(
+            injector.bring_forward(WINDOW, &lease, WAIT),
+            Err(InjectError::Dropped)
+        );
+        assert!(lease.is_current());
+        drop(open);
     }
 }

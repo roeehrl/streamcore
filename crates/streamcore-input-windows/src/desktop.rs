@@ -554,9 +554,11 @@ pub fn running_apps() -> Vec<AppWindow> {
 /// event, no window is in the foreground, or the foreground process allowed it
 /// (`AllowSetForegroundWindow`). A host running in the background is usually none of these. Then
 /// Windows flashes the window's taskbar button instead and this returns false; the flash is the
-/// only thing that happened. Windows also makes the same exception after an Alt key press,
-/// which is why hosts send [`MASKED_ALT_TAP`](crate::keys::MASKED_ALT_TAP) first; that is
-/// injected input and belongs to whoever holds the lease, so this function does not do it.
+/// only thing that happened. Windows also makes the same exception after an Alt key press; that
+/// is injected input and belongs to whoever holds the lease, so this function does not do it. A
+/// host that holds the lease calls [`Injector::bring_forward`](crate::Injector::bring_forward)
+/// instead, which sends the masked Alt tap in order with the client's keys and attaches to the
+/// foreground thread for the request.
 ///
 /// A true return means Windows accepted the request; the change of foreground follows at once
 /// but is the target's to complete, and a minimized window's restore is posted, not awaited.

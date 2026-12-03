@@ -214,6 +214,11 @@ pub enum InjectError {
     /// The queue is full and this event was a pointer move (a hover, a move of a stroke or of
     /// touch contacts, a scroll, a pan or a pinch change), so it was dropped. The lease is still
     /// good and nothing is held because of it; the next move carries on.
+    ///
+    /// For [`Injector::bring_forward`](crate::Injector::bring_forward): the queue was full, or
+    /// the request was discarded before its turn by
+    /// [`Injector::release_all`](crate::Injector::release_all). Nothing was done and the lease
+    /// is still good.
     Dropped,
     /// The queue is full, or too much text is waiting, and this event could not be dropped
     /// without losing a key-up or a release. The lease has been revoked, everything queued was
