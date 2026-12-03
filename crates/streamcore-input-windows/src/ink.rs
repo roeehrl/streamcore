@@ -10,7 +10,10 @@
 //! [`PenSettings::shell_handwriting`] is `None` there.
 //!
 //! Windows exposes these only through WinRT (`Windows.UI.Input.Inking.PenAndInkSettings`,
-//! Windows 10 1809 and later); there is no Win32 call or documented registry value for them.
+//! Windows 10 1809 and later: `UniversalApiContract` 7, build 17763); there is no Win32 call or
+//! documented registry value for them. Both properties read here are on the class's first
+//! interface (`IPenAndInkSettings`), so they are there wherever the class is; only
+//! `SetPenHandedness`, not used here, came later.
 //! The rule that reads the answers is portable and tested on every platform; the read itself is
 //! built on Windows only.
 
