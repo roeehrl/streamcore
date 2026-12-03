@@ -416,7 +416,7 @@ fn run(p: Params, control: &Control, on_open: OnOpen) {
                     "capture: {}: the display is gone",
                     p.methods[index].name()
                 ));
-                control.tell(|| p.events.source_gone(p.id, SourceGone::Unavailable));
+                control.tell(|| (p.gone)(SourceGone::Unavailable));
                 return;
             }
             Grab::Next(skip) => {
