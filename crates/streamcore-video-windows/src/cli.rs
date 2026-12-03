@@ -1,6 +1,6 @@
 //! Command line of `streamcore-video-windows-bench`.
 
-use crate::capture_fallback::{CaptureChoice, InjectedWgcFailure};
+use crate::capture_fallback::{CaptureChoice, InjectedWgcFailure, InjectedWgcKind};
 use crate::software::EncoderChoice;
 
 pub const USAGE: &str = "\
@@ -73,8 +73,11 @@ options:
                              (default, as streams do), or that one method only (measures a fallback on
                              any PC; Desktop Duplication needs the display on the stream's adapter).
                              A window is WGC only
-  --fail-wgc HRESULT|frames  test: every WGC capture fails to start with HRESULT (hex), or starts and
-                             delivers no frame (`frames`), so the fallback takes over
+  --fail-wgc HRESULT[:N]|frames[:N]
+                             test: every WGC capture fails to start with HRESULT (hex), or starts and
+                             delivers no frame (`frames`), so the fallback takes over; with :N only
+                             the first N sessions do (a transient code such as 80004005, or frames,
+                             then has WGC tried again after 15 s and take the display back)
   --fail-dxgi HRESULT[:N]    test: every Desktop Duplication made fails with HRESULT (hex) instead, or
                              the first N (a transient code such as 80070005 then has GDI stand in
                              and Desktop Duplication come back after 15 s)
@@ -231,6 +234,19 @@ fn fail_hardware(v: &str) -> Option<(u32, Option<u32>)> {
     let hex = code.trim_start_matches("0x").trim_start_matches("0X");
     let code = u32::from_str_radix(hex, 16).ok().filter(|&c| c != 0)?;
     Some((code, rounds))
+}
+
+/// `--fail-wgc`'s value: `frames` or an `HRESULT` in hex, then `:N` sessions.
+fn fail_wgc(v: &str) -> Option<InjectedWgcFailure> {
+    let (kind, starts) = match v.split_once(':') {
+        Some((kind, starts)) => (kind, Some(starts.parse().ok().filter(|&n: &u32| n > 0)?)),
+        None => (v, None),
+    };
+    let kind = match kind {
+        "frames" => InjectedWgcKind::NoFrames,
+        code => InjectedWgcKind::Start(hresult(code)?),
+    };
+    Some(InjectedWgcFailure { kind, starts })
 }
 
 /// An `HRESULT` in hex, with or without `0x`; never 0 (success).
@@ -447,12 +463,7 @@ pub fn parse(args: Vec<String>) -> Result<Options, String> {
             }
             "--fail-wgc" => {
                 let v = it.next().ok_or("--fail-wgc needs a value")?;
-                o.fail_wgc = Some(match v.as_str() {
-                    "frames" => InjectedWgcFailure::NoFrames,
-                    code => InjectedWgcFailure::Start(
-                        hresult(code).ok_or(format!("--fail-wgc: bad value {v}"))?,
-                    ),
-                });
+                o.fail_wgc = Some(fail_wgc(&v).ok_or(format!("--fail-wgc: bad value {v}"))?);
             }
             "--fail-dxgi" => {
                 let v = it.next().ok_or("--fail-dxgi needs a value")?;
@@ -597,18 +608,23 @@ mod tests {
             let o = parse(args(&format!("bench --capture {value}"))).unwrap();
             assert_eq!(o.capture, choice, "{value}");
         }
-        assert_eq!(
-            parse(args("bench --fail-wgc 0x80004005")).unwrap().fail_wgc,
-            Some(InjectedWgcFailure::Start(0x8000_4005))
-        );
-        assert_eq!(
-            parse(args("bench --fail-wgc 887A0004")).unwrap().fail_wgc,
-            Some(InjectedWgcFailure::Start(0x887A_0004))
-        );
-        assert_eq!(
-            parse(args("bench --fail-wgc frames")).unwrap().fail_wgc,
-            Some(InjectedWgcFailure::NoFrames)
-        );
+        let fail = |kind, starts| Some(InjectedWgcFailure { kind, starts });
+        for (value, want) in [
+            (
+                "0x80004005",
+                fail(InjectedWgcKind::Start(0x8000_4005), None),
+            ),
+            ("887A0004", fail(InjectedWgcKind::Start(0x887A_0004), None)),
+            (
+                "80004005:1",
+                fail(InjectedWgcKind::Start(0x8000_4005), Some(1)),
+            ),
+            ("frames", fail(InjectedWgcKind::NoFrames, None)),
+            ("frames:2", fail(InjectedWgcKind::NoFrames, Some(2))),
+        ] {
+            let o = parse(args(&format!("bench --fail-wgc {value}"))).unwrap();
+            assert_eq!(o.fail_wgc, want, "{value}");
+        }
         assert_eq!(parse(args("bench")).unwrap().fail_dxgi, None);
         assert_eq!(
             parse(args("bench --fail-dxgi 887A0004")).unwrap().fail_dxgi,
@@ -627,6 +643,9 @@ mod tests {
             "bench --fail-wgc",
             "bench --fail-wgc 0",
             "bench --fail-wgc soon",
+            "bench --fail-wgc frames:0",
+            "bench --fail-wgc frames:x",
+            "bench --fail-wgc 0:1",
             "bench --window Notepad --capture dxgi",
             "bench --window Notepad --capture gdi",
             "bench --fail-dxgi",

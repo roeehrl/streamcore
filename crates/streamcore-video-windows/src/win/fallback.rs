@@ -3,13 +3,19 @@
 //! supported, fails to start, or delivers no first frame; the rules are in
 //! [`crate::capture_fallback`].
 //!
-//! The thread opens the first method that works, reports that to `start`, and then takes
-//! frames: each is copied into a texture of its own pool on the stream's device and delivered
-//! with `CaptureEvents::frame` from this thread, so convert and submit run here (the device is
-//! multithread-protected, as for every stage). A texture goes back to the pool once its surface
-//! is released and every convert recorded for it has completed (`surfaces::Hold::Pool`). The
-//! thread waits out the stream's minimum interval between frames, and stops within
-//! [`ACQUIRE_SLICE_MS`] of `Control::stop`; it is never joined on the executor.
+//! [`spawn`] returns at once: the thread opens the first method that works and reports that
+//! itself (the start's `op_done`, or the source gone after WGC delivered nothing), so a slow open
+//! never holds the executor. It then takes frames: each is copied into a texture of its own pool
+//! on the stream's device and delivered with `CaptureEvents::frame` from this thread, so convert
+//! and submit run here (the device is multithread-protected, as for every stage). A texture goes
+//! back to the pool once its surface is released and every convert recorded for it has completed
+//! (`surfaces::Hold::Pool`). The thread waits out the stream's minimum interval between frames,
+//! and stops within [`ACQUIRE_SLICE_MS`] of `Control::stop`; it is never joined on the executor.
+//!
+//! When WGC is tried again and delivers, `Control::hand_over` ends the thread's deliveries: it
+//! waits for a frame being delivered at that moment (at most one), after which the thread
+//! delivers and reports nothing more, so the stream never gets a frame of this thread after
+//! WGC's.
 //!
 //! **Desktop Duplication** (`sys::dupl`) gives a frame when the desktop or the pointer changes.
 //! The image is copied into a texture that keeps the latest desktop, then into a pool texture,
@@ -19,7 +25,10 @@
 //! desktop gives a new frame only when the pointer is shown. `DXGI_ERROR_ACCESS_LOST` (a desktop
 //! switch, a mode change, the secure desktop) makes a new duplication; while that fails for a
 //! reason that passes, the stream keeps its last picture. A new size is reported with
-//! `CaptureEvents::layout_changed`.
+//! `CaptureEvents::layout_changed`. The first frame of a duplication is always delivered, also
+//! when it reports only a pointer change, so a still desktop shows from the start and after a
+//! new duplication. A display turned to a rotated orientation, with no method after this one,
+//! keeps the last picture and is looked at again once a second until it is upright.
 //!
 //! **GDI** (`sys::gdi`) has no event for a change: the thread copies the screen once every frame
 //! interval of the stream (the display's refresh interval while the stream has none), with the
@@ -39,14 +48,15 @@ use super::sys::dupl::{Duplication, OpenError};
 use super::sys::gdi::ScreenCopy;
 use crate::capture_fallback::{
     ACQUIRE_SLICE_MS, AfterFailure, CaptureChoice, CaptureFailure, CaptureInEffect, CaptureMethod,
-    CaptureSkip, DEVICE_LOST_WAIT, DuplicationStep, PassedOver, after_acquire, after_failure,
-    after_recreate, classify_capture_error, gdi_poll_interval_ns, opaque_and_changed,
-    recreate_delay, retries_later, retry_later_delay, skip_for, wait_before_next,
+    CaptureSkip, DEVICE_LOST_WAIT, DuplicationStep, MAX_RECREATE_DELAY, PassedOver, after_acquire,
+    after_failure, after_recreate, classify_capture_error, gdi_poll_interval_ns,
+    opaque_and_changed, recreate_delay, retries_later, retry_later_delay, skip_for,
+    wait_before_next, waits_out,
 };
 use crate::pointer::{self, PointerShape};
 use crate::trace::Recorder;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use streamcore_video::{
@@ -54,24 +64,37 @@ use streamcore_video::{
 };
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
-/// The longest `start` waits for the thread to open its first method.
-const START_BOUND: Duration = Duration::from_secs(2);
-
 /// What the executor changes while the thread runs.
 pub struct Control {
     stop: AtomicBool,
     wake: Event,
     min_interval_ns: AtomicU64,
     cursor: AtomicBool,
+    /// Held while the thread tells the stream anything (a frame, a layout, the source gone), so
+    /// `hand_over` can wait for that to end.
+    gate: Mutex<()>,
+    /// The size the stream last knew the display at, from this thread.
+    size: Mutex<(u32, u32)>,
 }
 
+/// What the thread calls once it has opened its first method, or failed to: from the thread,
+/// never on the executor.
+pub type OnOpen = Box<dyn FnOnce(Result<(), MediaError>) + Send>;
+
 impl Control {
-    pub fn new(min_interval_ns: u64, cursor: bool) -> Result<Arc<Self>, MediaError> {
+    /// `size`: the display's size as the stream knows it.
+    pub fn new(
+        min_interval_ns: u64,
+        cursor: bool,
+        size: (u32, u32),
+    ) -> Result<Arc<Self>, MediaError> {
         Ok(Arc::new(Self {
             stop: AtomicBool::new(false),
             wake: Event::new().map_err(|_| MediaError::OutOfResources)?,
             min_interval_ns: AtomicU64::new(min_interval_ns),
             cursor: AtomicBool::new(cursor),
+            gate: Mutex::new(()),
+            size: Mutex::new(size),
         }))
     }
 
@@ -79,6 +102,26 @@ impl Control {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
         self.wake.set();
+    }
+
+    /// Stops the thread and waits until it can tell the stream nothing more: at most the end of
+    /// one frame's delivery (its admission, convert and submit, run inline). For WGC taking the
+    /// display back. Returns the size the stream last knew the display at from this thread.
+    pub fn hand_over(&self) -> (u32, u32) {
+        self.stop();
+        drop(lock(&self.gate));
+        *lock(&self.size)
+    }
+
+    /// Runs `tell` (a call into the stream) unless the thread was stopped, never at the same
+    /// time as `hand_over`. False when stopped.
+    fn tell(&self, tell: impl FnOnce()) -> bool {
+        let _gate = lock(&self.gate);
+        if self.stopped() {
+            return false;
+        }
+        tell();
+        true
     }
 
     pub fn set_min_interval(&self, ns: u64) {
@@ -159,26 +202,18 @@ trait Grabber {
     }
 }
 
-/// Starts the thread and waits until it has opened a method (at most 2 s). The error is the
-/// stream's when no method opens.
-pub fn spawn(params: Params, control: Arc<Control>) -> Result<JoinHandle<()>, MediaError> {
-    let (ready, started) = mpsc::channel();
-    let c = control.clone();
-    let join = std::thread::Builder::new()
+/// Starts the thread and returns at once: the thread opens a method and calls `on_open` with
+/// the result (the error is the stream's when no method opens), then captures. An error here is
+/// a thread that could not be started; `on_open` is then not called.
+pub fn spawn(
+    params: Params,
+    control: Arc<Control>,
+    on_open: OnOpen,
+) -> Result<JoinHandle<()>, MediaError> {
+    std::thread::Builder::new()
         .name("display-capture".into())
-        .spawn(move || run(params, &c, &ready))
-        .map_err(|_| MediaError::OutOfResources)?;
-    match started.recv_timeout(START_BOUND) {
-        Ok(Ok(())) => Ok(join),
-        Ok(Err(e)) => {
-            let _ = join.join();
-            Err(e)
-        }
-        Err(_) => {
-            control.stop();
-            Err(MediaError::Timeout)
-        }
-    }
+        .spawn(move || run(params, &control, on_open))
+        .map_err(|_| MediaError::OutOfResources)
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -244,7 +279,7 @@ fn retry_plan(p: &Params, index: usize) -> Option<RetryLater> {
     let stopgap = lock(&p.in_effect)
         .passed_over
         .iter()
-        .any(|o| retries_later(o.method, o.skip));
+        .any(|o| o.method == CaptureMethod::DesktopDuplication && retries_later(o.method, o.skip));
     (gdi && stopgap).then(|| RetryLater::after(0))
 }
 
@@ -278,39 +313,42 @@ fn retry_duplication(p: &Params, retry: &mut Option<RetryLater>) -> Option<Dupli
 }
 
 /// Tells the stream about a new size after the capture moved to another method.
-fn switched(p: &Params, from: (u32, u32), to: (u32, u32)) {
+fn switched(p: &Params, control: &Control, from: (u32, u32), to: (u32, u32)) {
     p.notes
         .note(format!("capture: {}", lock(&p.in_effect).describe()));
-    if from != to
-        && let Some(layout) = (p.layout)(to)
-    {
-        p.events.layout_changed(p.id, layout);
+    if from != to {
+        resized(p, control, to);
     }
 }
 
-fn run(p: Params, control: &Control, ready: &mpsc::Sender<Result<(), MediaError>>) {
+fn run(p: Params, control: &Control, on_open: OnOpen) {
     // Desktop coordinates and duplication in physical pixels, whatever the host's awareness.
     let _physical = PhysicalPixels::new();
     let mmcss = Mmcss::capture();
-    let (mut index, mut grabber) = match open_from(&p, 0) {
-        Ok(opened) => opened,
+    let opened = open_from(&p, 0);
+    p.notes.note(match &opened {
+        Ok(_) => format!("capture: {}", lock(&p.in_effect).describe()),
+        Err(e) => format!(
+            "capture: no method started ({e}): {}",
+            lock(&p.in_effect).reasons()
+        ),
+    });
+    let (mut index, mut grabber) = match opened {
+        Ok(opened) => {
+            on_open(Ok(()));
+            opened
+        }
         Err(e) => {
-            let _ = ready.send(Err(e));
+            on_open(Err(e));
             return;
         }
     };
-    if ready.send(Ok(())).is_err() {
-        // `start` gave up waiting.
-        return;
-    }
     if let Err(e) = &mmcss {
         p.notes.note_once(format!("capture thread MMCSS: {e}"));
     }
     // The method's frames have another size than the stream was told (a scaled desktop).
-    if grabber.size() != p.size
-        && let Some(layout) = (p.layout)(grabber.size())
-    {
-        p.events.layout_changed(p.id, layout);
+    if grabber.size() != p.size {
+        resized(&p, control, grabber.size());
     }
     let mut retry = retry_plan(&p, index);
     // When the last frame was delivered, and when GDI last looked.
@@ -325,7 +363,7 @@ fn run(p: Params, control: &Control, ready: &mpsc::Sender<Result<(), MediaError>
                 .position(|m| *m == CaptureMethod::DesktopDuplication)
                 .unwrap_or(index);
             grabber = Box::new(g);
-            switched(&p, from, grabber.size());
+            switched(&p, control, from, grabber.size());
             continue;
         }
         let min = control.min_interval_ns.load(Ordering::Relaxed);
@@ -343,19 +381,21 @@ fn run(p: Params, control: &Control, ready: &mpsc::Sender<Result<(), MediaError>
         looked = Some(now_ns());
         match grabber.grab(ACQUIRE_SLICE_MS, control.cursor.load(Ordering::Relaxed)) {
             Grab::Frame { texture, pool, h0 } => {
-                if control.stopped() {
+                let mut frame = Some((texture, pool));
+                control.tell(|| {
+                    if let Some((texture, pool)) = frame.take() {
+                        deliver(&p, texture, pool, h0);
+                    }
+                });
+                if let Some((texture, pool)) = frame {
+                    // Stopped: the texture was never delivered.
                     pool.give(texture);
                     break;
                 }
-                deliver(&p, texture, pool, h0);
                 last = Some(now_ns());
             }
             Grab::Nothing => {}
-            Grab::Resized(size) => {
-                if let Some(layout) = (p.layout)(size) {
-                    p.events.layout_changed(p.id, layout);
-                }
-            }
+            Grab::Resized(size) => resized(&p, control, size),
             Grab::Wait(d) => control.sleep(d),
             Grab::DeviceLost => {
                 p.notes.note_once(
@@ -374,6 +414,15 @@ fn run(p: Params, control: &Control, ready: &mpsc::Sender<Result<(), MediaError>
                             .push(PassedOver { method, skip });
                         open_from(&p, index + 1).ok()
                     }
+                    AfterFailure::Stop(skip) if waits_out(skip) => {
+                        p.notes.note_once(format!(
+                            "capture: {} paused ({}); the last picture stays until it can go on",
+                            method.name(),
+                            skip.reason()
+                        ));
+                        control.sleep(MAX_RECREATE_DELAY);
+                        continue;
+                    }
                     AfterFailure::DeviceLost | AfterFailure::Stop(_) => None,
                 };
                 match next {
@@ -381,7 +430,7 @@ fn run(p: Params, control: &Control, ready: &mpsc::Sender<Result<(), MediaError>
                         let from = grabber.size();
                         (index, grabber) = (i, g);
                         retry = retry_plan(&p, index);
-                        switched(&p, from, grabber.size());
+                        switched(&p, control, from, grabber.size());
                     }
                     None => {
                         p.notes.note(format!(
@@ -389,15 +438,23 @@ fn run(p: Params, control: &Control, ready: &mpsc::Sender<Result<(), MediaError>
                             method.name(),
                             skip.reason()
                         ));
-                        if !control.stopped() {
-                            p.events.source_gone(p.id, SourceGone::Unavailable);
-                        }
+                        control.tell(|| p.events.source_gone(p.id, SourceGone::Unavailable));
                         return;
                     }
                 }
             }
         }
     }
+}
+
+/// Tells the stream the display has a new size.
+fn resized(p: &Params, control: &Control, size: (u32, u32)) {
+    control.tell(|| {
+        *lock(&control.size) = size;
+        if let Some(layout) = (p.layout)(size) {
+            p.events.layout_changed(p.id, layout);
+        }
+    });
 }
 
 /// Hands a frame to the stream, from this thread.
@@ -442,6 +499,9 @@ struct DuplicationGrabber {
     /// The desktop texture holds a change no frame has delivered yet (every pool texture was
     /// held): the next try delivers it, also when nothing new comes.
     pending: bool,
+    /// The duplication is new: its first frame is copied and delivered whatever it reports (it
+    /// may report only the pointer on a still desktop).
+    fresh: bool,
 }
 
 fn skip_of(e: OpenError) -> CaptureSkip {
@@ -466,6 +526,7 @@ impl DuplicationGrabber {
             pointer: Pointer::default(),
             readback: RegionReadback::new(&p.gpu),
             pending: false,
+            fresh: true,
         })
     }
 
@@ -474,6 +535,7 @@ impl DuplicationGrabber {
         match Duplication::open(&self.gpu, self.hmonitor) {
             Ok(dupl) => {
                 self.failures = 0;
+                self.fresh = true;
                 let size = dupl.size();
                 self.dupl = Some(dupl);
                 if size == self.pool.size {
@@ -592,7 +654,8 @@ impl Grabber for DuplicationGrabber {
         if let Some(shape) = frame.shape {
             self.pointer.shape = Some(shape);
         }
-        if frame.new_image {
+        let copy = frame.new_image || self.fresh;
+        if copy {
             let desktop = match self.desktop.take() {
                 Some(d) => Some(d),
                 None => self
@@ -607,10 +670,11 @@ impl Grabber for DuplicationGrabber {
                     return Grab::Wait(DEVICE_LOST_WAIT);
                 }
             }
+            self.fresh = false;
         }
         // The image is in the desktop texture: the duplication may have its buffer back.
         dupl.release();
-        if !frame.new_image && !(cursor && pointer_changed) {
+        if !copy && !(cursor && pointer_changed) {
             return Grab::Nothing;
         }
         self.compose(cursor, frame.present_ns)

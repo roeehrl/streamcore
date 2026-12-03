@@ -10,7 +10,8 @@
 //! drawn into the copy ([`crate::pointer`]). Where that is not available either (a display-only
 //! driver, a display on another adapter, a rotated display), GDI copies the screen into memory
 //! with `BitBlt`, which works on any driver, and the copy is uploaded to the stream's device.
-//! A window has WGC only.
+//! A method passed over for a reason that passes is tried again later ([`retries_later`]) and
+//! takes the display back once it works. A window has WGC only.
 
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -256,7 +257,8 @@ pub fn skip_for(hresult: u32) -> CaptureSkip {
 
 /// How long a display capture started with WGC waits for its first frame before it moves to the
 /// next method. WGC delivers a display's current picture as soon as it starts, so nothing in
-/// this time means it will deliver nothing (a virtual display adapter, some remote sessions).
+/// this time means it will deliver nothing (a virtual display adapter, some remote sessions), or
+/// nothing yet (a display asleep, a GPU too busy to compose): WGC is tried again later.
 pub const WGC_FIRST_FRAME_NS: u64 = 2_000_000_000;
 
 /// The first-frame watch of a WGC display capture, `since_start_ns` after its start.
@@ -281,9 +283,17 @@ pub fn first_frame(arrived: bool, since_start_ns: u64) -> FirstFrame {
 }
 
 /// A test failure injected into WGC (the bench's `--fail-wgc`), to exercise the fallbacks on a
-/// computer where WGC works.
+/// computer where WGC works. It applies to every session started, or to the first `starts`
+/// only, so the later try at WGC ([`retries_later`]) can be seen to bring it back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InjectedWgcFailure {
+pub struct InjectedWgcFailure {
+    pub kind: InjectedWgcKind,
+    /// How many sessions fail (`None`: every one).
+    pub starts: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InjectedWgcKind {
     /// The capture session fails to start with this `HRESULT`.
     Start(u32),
     /// The session starts and every frame it delivers is dropped unseen.
@@ -352,6 +362,43 @@ pub fn recreate_delay(failures: u32) -> Duration {
         .min(MAX_RECREATE_DELAY)
 }
 
+/// Whether a display that moved off `method` for `skip` tries it again later, while a method
+/// after it keeps the picture coming: WGC when it delivered no first frame (a display asleep
+/// when the stream started, a GPU too busy to compose in time) or failed to start for a reason
+/// that passes; Desktop Duplication when it failed at its start for a reason that passes (access
+/// denied while the secure desktop is up, too many duplications of the output), with GDI as the
+/// stopgap. Not a method that is not supported or not available, which a later try does not
+/// change.
+pub fn retries_later(method: CaptureMethod, skip: CaptureSkip) -> bool {
+    let passes = matches!(skip, CaptureSkip::Failed(code)
+        if classify_capture_error(code) == CaptureFailure::Transient);
+    match method {
+        CaptureMethod::Wgc => passes || skip == CaptureSkip::NoFrames,
+        CaptureMethod::DesktopDuplication => passes,
+        CaptureMethod::Gdi => false,
+    }
+}
+
+/// The first wait before a method passed over is tried again ([`retries_later`]); each try that
+/// fails doubles it, up to [`MAX_RETRY_LATER`]. The method in effect keeps the picture coming
+/// meanwhile.
+pub const FIRST_RETRY_LATER: Duration = Duration::from_secs(15);
+pub const MAX_RETRY_LATER: Duration = Duration::from_secs(240);
+
+/// The wait before the next try, after `tries` tries that failed (0 before the first).
+pub fn retry_later_delay(tries: u32) -> Duration {
+    FIRST_RETRY_LATER
+        .saturating_mul(1 << tries.min(16))
+        .min(MAX_RETRY_LATER)
+}
+
+/// Whether a running method that cannot go on for `skip`, with no method after it, keeps the
+/// last picture and tries again instead of ending the capture: a display turned to a rotated
+/// orientation, which Desktop Duplication does not deliver upright, may turn back.
+pub fn waits_out(skip: CaptureSkip) -> bool {
+    skip == CaptureSkip::Rotated
+}
+
 /// How long a capture thread waits before it takes the next frame, `since_last_ns` after it
 /// delivered one (Desktop Duplication) or last looked (GDI), for an interval of `interval_ns`
 /// (0: none). Frames that came meanwhile are not lost: Desktop Duplication accumulates them
@@ -384,27 +431,6 @@ pub fn opaque_and_changed(frame: &mut [u8], last: &mut Vec<u8>) -> bool {
     last.clear();
     last.extend_from_slice(frame);
     true
-}
-
-/// Whether a capture that moved from `method` for `skip` tries it again later: Desktop
-/// Duplication that failed at its start for a reason that passes (access denied while the
-/// secure desktop is up, too many duplications of the output) leaves GDI as a stopgap.
-pub fn retries_later(method: CaptureMethod, skip: CaptureSkip) -> bool {
-    method == CaptureMethod::DesktopDuplication
-        && matches!(skip, CaptureSkip::Failed(code)
-            if classify_capture_error(code) == CaptureFailure::Transient)
-}
-
-/// The first wait before a stopgap GDI capture tries Desktop Duplication again; each try that
-/// fails doubles it, up to [`MAX_RETRY_LATER`]. GDI keeps the picture coming meanwhile.
-pub const FIRST_RETRY_LATER: Duration = Duration::from_secs(15);
-pub const MAX_RETRY_LATER: Duration = Duration::from_secs(240);
-
-/// The wait before the next try, after `tries` tries that failed (0 before the first).
-pub fn retry_later_delay(tries: u32) -> Duration {
-    FIRST_RETRY_LATER
-        .saturating_mul(1 << tries.min(16))
-        .min(MAX_RETRY_LATER)
 }
 
 #[cfg(test)]
@@ -569,7 +595,8 @@ mod tests {
         ] {
             assert!(!retries_later(DesktopDuplication, skip), "{skip:?}");
         }
-        assert!(!retries_later(Wgc, CaptureSkip::Failed(E_FAIL)));
+        assert!(!retries_later(DesktopDuplication, CaptureSkip::NoFrames));
+        assert!(retries_later(Wgc, CaptureSkip::NoFrames));
         assert_eq!(retry_later_delay(0), Duration::from_secs(15));
         assert_eq!(retry_later_delay(1), Duration::from_secs(30));
         assert_eq!(retry_later_delay(4), Duration::from_secs(240));
@@ -637,6 +664,43 @@ mod tests {
             after_recreate(DXGI_ERROR_DEVICE_REMOVED, 1),
             DuplicationStep::DeviceLost
         );
+    }
+
+    #[test]
+    fn wgc_is_tried_again_later_only_for_a_failure_that_passes() {
+        use CaptureMethod::{Gdi, Wgc};
+        for skip in [
+            CaptureSkip::NoFrames,
+            CaptureSkip::Failed(E_FAIL),
+            CaptureSkip::Failed(E_ACCESSDENIED),
+        ] {
+            assert!(retries_later(Wgc, skip), "{skip:?}");
+        }
+        for skip in [
+            CaptureSkip::NotSupported,
+            CaptureSkip::NotAvailable(E_NOTIMPL),
+            CaptureSkip::Failed(DXGI_ERROR_DEVICE_REMOVED),
+            CaptureSkip::Forced,
+        ] {
+            assert!(!retries_later(Wgc, skip), "{skip:?}");
+        }
+        assert!(!retries_later(Gdi, CaptureSkip::Failed(E_FAIL)));
+        assert_eq!(retry_later_delay(0), Duration::from_secs(15));
+        assert_eq!(retry_later_delay(1), Duration::from_secs(30));
+        assert_eq!(retry_later_delay(4), Duration::from_secs(240));
+        assert_eq!(retry_later_delay(u32::MAX), MAX_RETRY_LATER);
+    }
+
+    #[test]
+    fn only_a_rotated_display_is_waited_out_when_no_method_is_left() {
+        assert!(waits_out(CaptureSkip::Rotated));
+        for skip in [
+            CaptureSkip::OtherAdapter,
+            CaptureSkip::NotAvailable(DXGI_ERROR_UNSUPPORTED),
+            CaptureSkip::Failed(E_FAIL),
+        ] {
+            assert!(!waits_out(skip), "{skip:?}");
+        }
     }
 
     #[test]
