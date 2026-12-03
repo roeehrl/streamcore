@@ -495,7 +495,13 @@ impl SecureChannel {
             io.endpoint
                 .as_ref()
                 .ok_or(ChannelError::InvalidConfiguration)?
-                .rebind(std::net::UdpSocket::bind(address).map_err(|_| ChannelError::Io)?)
+                .rebind(
+                    crate::sockopt::bind_udp(
+                        address,
+                        crate::tuning::transport_tuning().peer_to_peer,
+                    )
+                    .map_err(|_| ChannelError::Io)?,
+                )
                 .map_err(|_| ChannelError::Io)
         })
         .await
@@ -779,10 +785,9 @@ pub async fn connect_secure_with(
         .into_iter()
         .map(|p| {
             Ok(DialPath {
-                address: p
-                    .address
-                    .parse()
-                    .map_err(|_| ChannelError::InvalidConfiguration)?,
+                // A link-local address's zone may be an index or an interface name.
+                address: crate::sockopt::parse_socket_addr(&p.address)
+                    .ok_or(ChannelError::InvalidConfiguration)?,
                 kind: match p.transport {
                     ChannelTransport::Quic => TransportKind::Quic,
                     ChannelTransport::TlsTcp => TransportKind::TlsTcp,

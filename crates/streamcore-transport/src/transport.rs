@@ -230,9 +230,13 @@ impl Session {
     }
     /// A path change can rebind QUIC without changing the authenticated peer.
     /// TCP reconnect is driven by the owner with a fresh registry generation.
+    /// The new socket follows the process's current `peer_to_peer` tuning.
     pub fn rebind(&self, address: SocketAddr) -> Result<(), TransportError> {
         let endpoint = self.endpoint.as_ref().ok_or(TransportError::InvalidPaths)?;
-        endpoint.rebind(std::net::UdpSocket::bind(address)?)?;
+        endpoint.rebind(crate::sockopt::bind_udp(
+            address,
+            transport_tuning().peer_to_peer,
+        )?)?;
         Ok(())
     }
     async fn negotiate(mut self, hello: &Hello) -> Result<Self, TransportError> {
@@ -328,9 +332,14 @@ impl SessionListener {
             .map(|cert| certificate_fingerprint(cert))
             .collect();
         let config = identity.server_config(trusted)?;
-        let tcp = TcpListener::bind(address).await?;
-        let (tcp, quic) =
-            bind_both_transports(address, tcp, quic_server(&config, &tuning)?).await?;
+        let tcp = bind_tcp(address, tuning.peer_to_peer).await?;
+        let (tcp, quic) = bind_both_transports(
+            address,
+            tcp,
+            quic_server(&config, &tuning)?,
+            tuning.peer_to_peer,
+        )
+        .await?;
         let address = tcp.local_addr()?;
         let trust = Arc::new(StdMutex::new(ListenerTrust {
             config,
@@ -458,9 +467,10 @@ async fn bind_both_transports(
     requested: SocketAddr,
     mut tcp: TcpListener,
     config: quinn::ServerConfig,
+    peer_to_peer: bool,
 ) -> Result<(TcpListener, quinn::Endpoint), TransportError> {
     for attempt in 0..16 {
-        match quinn::Endpoint::server(config.clone(), tcp.local_addr()?) {
+        match quic_endpoint(Some(config.clone()), tcp.local_addr()?, peer_to_peer) {
             Ok(quic) => return Ok((tcp, quic)),
             Err(error)
                 if error.kind() == std::io::ErrorKind::AddrInUse
@@ -468,12 +478,44 @@ async fn bind_both_transports(
                     && attempt < 15 =>
             {
                 // Retain the old TCP reservation while choosing another port.
-                tcp = TcpListener::bind(requested).await?;
+                tcp = bind_tcp(requested, peer_to_peer).await?;
             }
             Err(error) => return Err(error.into()),
         }
     }
     unreachable!("last binding attempt returns its error")
+}
+
+/// A TCP listener; with `peer_to_peer` it also accepts from peer-to-peer
+/// interfaces (Apple platforms, [`TransportTuning::peer_to_peer`]).
+async fn bind_tcp(address: SocketAddr, peer_to_peer: bool) -> std::io::Result<TcpListener> {
+    let listener = TcpListener::bind(address).await?;
+    if peer_to_peer {
+        crate::sockopt::set_receive_any_interface(&listener)?;
+    }
+    Ok(listener)
+}
+
+/// A QUIC endpoint on a UDP socket at `address`: a server with `server`, else a
+/// client. Without `peer_to_peer` (or off Apple platforms) it is quinn's own
+/// constructor; with it, the socket is made here so the option can be set
+/// (quinn's server constructor binds the same way; its client one also asks for
+/// a dual-stack socket, which `[::]` is by default on Apple platforms).
+fn quic_endpoint(
+    server: Option<quinn::ServerConfig>,
+    address: SocketAddr,
+    peer_to_peer: bool,
+) -> std::io::Result<quinn::Endpoint> {
+    if !peer_to_peer || !cfg!(target_vendor = "apple") {
+        return match server {
+            Some(server) => quinn::Endpoint::server(server, address),
+            None => quinn::Endpoint::client(address),
+        };
+    }
+    let socket = crate::sockopt::bind_udp(address, true)?;
+    let runtime =
+        quinn::default_runtime().ok_or_else(|| std::io::Error::other("no async runtime found"))?;
+    quinn::Endpoint::new(quinn::EndpointConfig::default(), server, socket, runtime)
 }
 
 fn quic_server(
@@ -928,7 +970,7 @@ async fn connect_path_once(
 ) -> Result<Session, TransportError> {
     let session = match path.kind {
         TransportKind::TlsTcp => {
-            let stream = TcpStream::connect(path.address).await?;
+            let stream = crate::sockopt::connect_tcp(path.address, tuning.peer_to_peer).await?;
             configure_tcp(&stream, tuning)?;
             let locator = PeerLocator::Socket(path.address);
             tls_client_session(config, stream, TransportKind::TlsTcp, locator).await?
@@ -941,8 +983,11 @@ async fn connect_path_once(
             } else {
                 "[::]:0"
             };
-            let mut endpoint =
-                quinn::Endpoint::client(bind.parse().map_err(|_| TransportError::InvalidPaths)?)?;
+            let mut endpoint = quic_endpoint(
+                None,
+                bind.parse().map_err(|_| TransportError::InvalidPaths)?,
+                tuning.peer_to_peer,
+            )?;
             let crypto = quinn::crypto::rustls::QuicClientConfig::try_from((*config).clone())
                 .map_err(|_| TransportError::Connection)?;
             let mut client = quinn::ClientConfig::new(Arc::new(crypto));
@@ -978,9 +1023,14 @@ async fn connect_path_once(
     session.negotiate(hello).await
 }
 
-/// No Nagle delay on every TLS/TCP socket; the unsent-byte bound when tuned.
+/// No Nagle delay on every TLS/TCP socket; the unsent-byte bound and
+/// peer-to-peer reception when tuned (an accepted socket may not inherit the
+/// listener's).
 fn configure_tcp(stream: &TcpStream, tuning: &TransportTuning) -> Result<(), TransportError> {
     stream.set_nodelay(true)?;
+    if tuning.peer_to_peer {
+        crate::sockopt::set_receive_any_interface(stream)?;
+    }
     if let Some(bytes) = tuning.tcp_notsent_lowat {
         crate::sockopt::set_notsent_lowat(stream, bytes)?;
     }
@@ -1026,7 +1076,10 @@ mod binding_tests {
 
     #[tokio::test]
     async fn udp_collision_reselects_only_an_ephemeral_port() {
-        for ephemeral in [true, false] {
+        // The peer-to-peer socket is made by StreamCore, not quinn: the same rule.
+        for (ephemeral, peer_to_peer) in
+            [(true, false), (false, false), (true, true), (false, true)]
+        {
             let identity = PeerIdentity::generate().unwrap();
             let config = quic_server(
                 &identity.server_config(Vec::new()).unwrap(),
@@ -1039,7 +1092,7 @@ mod binding_tests {
             if ephemeral {
                 requested.set_port(0);
             }
-            match bind_both_transports(requested, tcp, config).await {
+            match bind_both_transports(requested, tcp, config, peer_to_peer).await {
                 Ok((tcp, quic)) => {
                     assert!(ephemeral, "a configured port must not silently change");
                     assert_ne!(tcp.local_addr().unwrap().port(), occupied.port());
