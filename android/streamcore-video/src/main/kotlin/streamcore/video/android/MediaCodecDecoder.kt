@@ -393,6 +393,9 @@ class MediaCodecDecoder(
     ): MediaFormat =
         MediaFormat.createVideoFormat(mime, parameters.width, parameters.height).apply {
             parameters.csd.forEachIndexed { i, csd -> setByteBuffer("csd-$i", java.nio.ByteBuffer.wrap(csd)) }
+            // In every key set: without it the input buffers are sized from the codec's
+            // default, and a large keyframe would not fit (decode answers OutOfResources).
+            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, parameters.maxInputSize)
             if (keys.lowLatency) {
                 if (Build.VERSION.SDK_INT >= 30) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
@@ -543,10 +546,21 @@ class MediaCodecDecoder(
 
 /** A configuration record's parameter sets as Annex-B csd buffers, and the picture size. */
 internal class ParameterSets(val csd: List<ByteArray>, val width: Int, val height: Int) {
+    /**
+     * The input buffer size to ask for (KEY_MAX_INPUT_SIZE): half an uncompressed 8-bit 4:2:0
+     * picture (width x height x 3/4 bytes), at least [MIN_INPUT_SIZE]. A coded keyframe of
+     * that size fits even at a high bitrate.
+     */
+    val maxInputSize: Int
+        get() = maxOf(width.toLong() * height * 3 / 4, MIN_INPUT_SIZE.toLong())
+            .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+
     companion object {
         private val START = byteArrayOf(0, 0, 0, 1)
         private const val FALLBACK_WIDTH = 1920
         private const val FALLBACK_HEIGHT = 1080
+        const val MIN_INPUT_SIZE = 2 * 1024 * 1024
+        private const val HEVC_SPS = 33
 
         /** An AVCDecoderConfigurationRecord: csd-0 the SPS, csd-1 the PPS. */
         fun fromAvcC(avcc: ByteArray): ParameterSets? {
@@ -572,6 +586,7 @@ internal class ParameterSets(val csd: List<ByteArray>, val width: Int, val heigh
             var at = 22
             val arrays = hvcc[at++].toInt() and 0xff
             var csd = ByteArray(0)
+            var size: Pair<Int, Int>? = null
             repeat(arrays) {
                 if (at + 3 > hvcc.size) return null
                 at += 1
@@ -581,10 +596,14 @@ internal class ParameterSets(val csd: List<ByteArray>, val width: Int, val heigh
                     val unit = nal(hvcc, at) ?: return null
                     at += 2 + unit.size
                     csd += START + unit
+                    if (size == null && unit.isNotEmpty() && ((unit[0].toInt() shr 1) and 0x3f) == HEVC_SPS) {
+                        size = HevcSps.size(unit)
+                    }
                 }
             }
             if (csd.isEmpty()) return null
-            return ParameterSets(listOf(csd), FALLBACK_WIDTH, FALLBACK_HEIGHT)
+            val (w, h) = size ?: (FALLBACK_WIDTH to FALLBACK_HEIGHT)
+            return ParameterSets(listOf(csd), w, h)
         }
 
         private fun nal(record: ByteArray, at: Int): ByteArray? {
@@ -599,7 +618,7 @@ internal class ParameterSets(val csd: List<ByteArray>, val width: Int, val heigh
 /** Just enough of an H.264 SPS for the picture size (7.3.2.1.1), cropping applied. */
 internal object H264Sps {
     fun size(nal: ByteArray): Pair<Int, Int>? = try {
-        val r = Bits(unescape(nal.copyOfRange(1, nal.size)))
+        val r = RbspBits(nal, 1)
         val profile = r.bits(8)
         r.bits(16)
         r.ue()
@@ -648,43 +667,114 @@ internal object H264Sps {
     } catch (e: IndexOutOfBoundsException) {
         null
     }
+}
 
-    private fun unescape(data: ByteArray): ByteArray {
-        val out = java.io.ByteArrayOutputStream(data.size)
-        var zeros = 0
-        for (b in data) {
-            if (zeros >= 2 && b.toInt() == 3) {
-                zeros = 0
-                continue
-            }
-            zeros = if (b.toInt() == 0) zeros + 1 else 0
-            out.write(b.toInt())
+/**
+ * Just enough of an HEVC SPS for the picture size (7.3.2.2.1): pic_width_in_luma_samples and
+ * pic_height_in_luma_samples, less the conformance window. Null when the SPS is cut short or
+ * the size is out of range.
+ */
+internal object HevcSps {
+    /** Larger than any level allows (6.2: 8192x4320), so a misparse is caught. */
+    private const val MAX_DIMENSION = 16384
+
+    fun size(nal: ByteArray): Pair<Int, Int>? = try {
+        // After the two-byte NAL unit header.
+        val r = RbspBits(nal, 2)
+        r.bits(4) // sps_video_parameter_set_id
+        val maxSubLayersMinus1 = r.bits(3)
+        r.bits(1) // sps_temporal_id_nesting_flag
+        skipProfileTierLevel(r, maxSubLayersMinus1)
+        r.ue() // sps_seq_parameter_set_id
+        val chromaFormat = r.ue()
+        val separatePlanes = chromaFormat == 3 && r.bits(1) == 1
+        var width = r.ue()
+        var height = r.ue()
+        if (r.bits(1) == 1) {
+            // Offsets count chroma samples: SubWidthC and SubHeightC (table 6-1), 1 for
+            // monochrome, 4:4:4 and separate colour planes (ChromaArrayType 0 or 3).
+            val subWidth = if (!separatePlanes && (chromaFormat == 1 || chromaFormat == 2)) 2 else 1
+            val subHeight = if (!separatePlanes && chromaFormat == 1) 2 else 1
+            val left = r.ue(); val right = r.ue(); val top = r.ue(); val bottom = r.ue()
+            width -= (left + right) * subWidth
+            height -= (top + bottom) * subHeight
         }
-        return out.toByteArray()
+        if (width in 1..MAX_DIMENSION && height in 1..MAX_DIMENSION) width to height else null
+    } catch (e: IndexOutOfBoundsException) {
+        null
     }
 
-    private class Bits(val data: ByteArray) {
-        var at = 0
-        fun bits(n: Int): Int {
-            var v = 0
-            repeat(n) {
-                val bit = (data[at / 8].toInt() shr (7 - at % 8)) and 1
-                at++
-                v = (v shl 1) or bit
-            }
-            return v
+    /** profile_tier_level(1, maxSubLayersMinus1) (7.3.3). */
+    private fun skipProfileTierLevel(r: RbspBits, maxSubLayersMinus1: Int) {
+        // general_profile_space .. general_inbld_flag/reserved (88 bits), general_level_idc.
+        r.skip(88 + 8)
+        val profilePresent = BooleanArray(maxSubLayersMinus1)
+        val levelPresent = BooleanArray(maxSubLayersMinus1)
+        for (i in 0 until maxSubLayersMinus1) {
+            profilePresent[i] = r.bits(1) == 1
+            levelPresent[i] = r.bits(1) == 1
         }
-        fun ue(): Int {
+        // reserved_zero_2bits up to eight sub-layers.
+        if (maxSubLayersMinus1 > 0) r.skip(2 * (8 - maxSubLayersMinus1))
+        for (i in 0 until maxSubLayersMinus1) {
+            if (profilePresent[i]) r.skip(88)
+            if (levelPresent[i]) r.skip(8)
+        }
+    }
+}
+
+/**
+ * An exp-Golomb bit reader over a NAL unit's payload from [from], emulation prevention bytes
+ * removed. Reading past the end throws IndexOutOfBoundsException.
+ */
+private class RbspBits(nal: ByteArray, from: Int) {
+    private val data = unescape(nal, from)
+    private var at = 0
+
+    fun bits(n: Int): Int {
+        var v = 0
+        repeat(n) {
+            val bit = (data[at / 8].toInt() shr (7 - at % 8)) and 1
+            at++
+            v = (v shl 1) or bit
+        }
+        return v
+    }
+
+    fun skip(n: Int) {
+        if (at + n > data.size * 8) throw IndexOutOfBoundsException()
+        at += n
+    }
+
+    fun ue(): Int {
+        var zeros = 0
+        while (bits(1) == 0) {
+            zeros++
+            if (zeros > 31) throw IndexOutOfBoundsException()
+        }
+        return (1 shl zeros) - 1 + bits(zeros)
+    }
+
+    fun se(): Int {
+        val k = ue()
+        return if (k % 2 == 1) (k + 1) / 2 else -(k / 2)
+    }
+
+    private companion object {
+        fun unescape(nal: ByteArray, from: Int): ByteArray {
+            if (from > nal.size) throw IndexOutOfBoundsException()
+            val out = java.io.ByteArrayOutputStream(nal.size - from)
             var zeros = 0
-            while (bits(1) == 0) {
-                zeros++
-                if (zeros > 31) throw IndexOutOfBoundsException()
+            for (i in from until nal.size) {
+                val b = nal[i]
+                if (zeros >= 2 && b.toInt() == 3) {
+                    zeros = 0
+                    continue
+                }
+                zeros = if (b.toInt() == 0) zeros + 1 else 0
+                out.write(b.toInt())
             }
-            return (1 shl zeros) - 1 + bits(zeros)
-        }
-        fun se(): Int {
-            val k = ue()
-            return if (k % 2 == 1) (k + 1) / 2 else -(k / 2)
+            return out.toByteArray()
         }
     }
 }

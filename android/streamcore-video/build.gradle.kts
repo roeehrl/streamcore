@@ -71,4 +71,6 @@ dependencies {
     api("net.java.dev.jna:jna:5.19.1@aar")
     // The async calls (ClientStream.nextMessage, closeStream, pairWithHost, connectSecure).
     api("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    // JVM unit tests of the pure Kotlin (parameter set parsing): ./gradlew :streamcore-video:testDebugUnitTest
+    testImplementation("junit:junit:4.13.2")
 }
