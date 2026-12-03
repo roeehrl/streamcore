@@ -641,8 +641,12 @@ Desktop Duplication or GDI (on their own thread) when WGC shows nothing, and dua
 - **Window targets.** `CaptureTarget::Window` is a WGC capture item for one window; `window_id` is
   the window's handle value, valid on that computer until the window closes. A new size is a
   layout change (a new epoch) once it has held for 200 ms, so a drag is one change; the window
-  closing is `SourceGone::Closed`; and a minimized window delivers nothing, like an idle screen. No window fit (`window_fit: false`) and no region of a
-  window. Details are in `crates/streamcore-video-windows/README.md`.
+  closing is `SourceGone::Closed`; and a minimized window delivers nothing, like an idle screen. No window fit in the backend (`window_fit: false`) and no region of a
+  window. A host fits a window itself with `streamcore-input-windows`' `desktop::window_layout`,
+  `restore_window`, `WindowLayout::fit_to_aspect` and `set_window_rect`: the visible frame
+  becomes the largest rectangle of the client's aspect in the monitor's work area, centred, and
+  the capture follows the new size like any resize. Details are in
+  `crates/streamcore-video-windows/README.md`.
 - **Encoder order (as shipped).** A stream's encoder is the first of these that configures:
   the hardware H.264 MFTs `MFTEnum2` lists for the stream's adapter; when it lists none, the
   adapter vendor's registered hardware MFTs, created directly; last, Microsoft's software H.264
