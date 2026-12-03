@@ -692,14 +692,21 @@ Desktop Duplication or GDI (on their own thread) when WGC shows nothing, and dua
   session cannot be made or started, or it delivers no frame within 2 s of starting (WGC
   delivers a display's picture at once, so silence means none will come). A lost device is
   `DeviceLost`, never another method. Duplication works on the adapter that drives the output
-  only, and gives a rotated display's image unrotated, so those displays have no fallback. The
-  thread copies each frame into a pool texture of the stream's device and delivers it from
-  there (convert and submit run on it), waits out the stream's minimum interval between
-  frames, draws the pointer when the capture shows it (duplication reports it apart from the
-  image), and makes a new duplication after `DXGI_ERROR_ACCESS_LOST`, keeping the last picture
-  while the secure desktop is up. Which method a capture uses, and why it passed the others
-  over, is typed (`CaptureInEffect`, `CaptureSkip`) so a host can say so; the rules are
-  `capture_fallback`, pure functions with unit tests. A window has WGC only.
+  only, and gives a rotated display's image unrotated, so those displays, and a display-only
+  driver without duplication, move on to GDI. The thread copies each frame into a pool texture
+  of the stream's device and delivers it from there (convert and submit run on it), waits out
+  the stream's minimum interval between frames, draws the pointer when the capture shows it
+  (duplication reports it apart from the image), and makes a new duplication after
+  `DXGI_ERROR_ACCESS_LOST`, keeping the last picture while the secure desktop is up. GDI
+  (`BitBlt` with `CAPTUREBLT` into a DIB section) is the last method: polled at the stream's
+  frame interval, made opaque, delivered only when it changed, and uploaded into a pool
+  texture, so its frames are textures like the others' (not `CpuMapped`); Windows draws the
+  pointer into the copy. GDI that stands in for a duplication that failed at its start for a
+  reason that passes tries duplication again after 15 s, doubling to 4 minutes, and goes back
+  to it. Which method a capture uses, and why it passed the others over, is typed
+  (`CaptureInEffect`, `CaptureSkip`; `CaptureMethod::on_cpu` marks the basic capture) so a host
+  can say so; the rules are `capture_fallback`, pure functions with unit tests. A window has
+  WGC only.
 - **Adapter policy (as shipped).** Per output: its own adapter if that has a hardware H.264
   MFT; else a discrete adapter that has one, else any other adapter that has one (WGC then
   captures on the encoder's adapter and DWM copies across); else `Software`, which names the
