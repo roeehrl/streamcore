@@ -34,8 +34,24 @@
 //!   1 x 1 placeholder, the first frame that carries a size only sizes the pool, and delivery
 //!   starts with the next one.
 //! - A region of a window is not offered: `CaptureTarget::Region` names a display.
+//!
+//! **A display that WGC cannot capture** moves to the next method
+//! ([`crate::capture_fallback`]), captured on a thread of its own ([`super::fallback`]):
+//!
+//! - WGC is not supported (`GraphicsCaptureSession::IsSupported` is false), or the display's
+//!   capture item cannot be made: `open` succeeds and `start` starts the next method.
+//! - The session fails to start (the frame pool, the session or `StartCapture`): the next
+//!   method, from `start`, which answers with that method's result.
+//! - The session starts and no frame arrives in `capture_fallback::WGC_FIRST_FRAME_NS`: a
+//!   one-shot `DispatcherQueueTimer` on the executor stops the session and starts the next
+//!   method. If none starts, the source is reported gone (`SourceGone::Unavailable`).
+//!
+//! A lost device is never answered with another method. Which method a capture uses, and why
+//! it passed the others over, is `last_in_effect` (`capture_fallback::CaptureInEffect`), with a
+//! note. A window has WGC only: where WGC is not supported, `open` answers `Unsupported`.
 
-use super::surfaces::{Entry, Surfaces};
+use super::fallback::{self, Control};
+use super::surfaces::{Entry, Hold, Surfaces};
 use super::sys::com::{TimerPeriod, now_ns};
 use super::sys::d3d;
 use super::sys::d3d::{
@@ -43,6 +59,10 @@ use super::sys::d3d::{
     texture_size,
 };
 use super::sys::hwnd;
+use crate::capture_fallback::{
+    AfterFailure, CaptureChoice, CaptureInEffect, CaptureMethod, CaptureSkip, FirstFrame,
+    InjectedWgcFailure, PassedOver, after_failure, first_frame, order, skip_for, window_allowed,
+};
 use crate::clock::hundred_ns_to_ns;
 use crate::trace::Recorder;
 use crate::window::{
@@ -50,6 +70,8 @@ use crate::window::{
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use streamcore_video::{
     CaptureBackend, CaptureCaps, CaptureEvents, CaptureId, CaptureSpec, CaptureTarget,
     CaptureTargetKind, CaptureUpdate, ColorPrimaries, ColorTags, CursorMode, DisplayLayout,
@@ -67,6 +89,11 @@ use windows::Graphics::SizeInt32;
 use windows::System::{DispatcherQueue, DispatcherQueueTimer};
 use windows::core::{HSTRING, IInspectable, h};
 
+/// `RPC_E_WRONG_THREAD`: WGC was asked to start on a thread without a `DispatcherQueue`.
+const RPC_E_WRONG_THREAD: u32 = 0x8001_010E;
+/// `E_FAIL`, for a WGC call that failed without an `HRESULT` of its own.
+const E_FAIL: u32 = 0x8000_4005;
+
 /// What WGC delivers for an SDR desktop: sRGB-encoded BGRA.
 pub const SDR_DESKTOP: ColorTags = ColorTags {
     primaries: ColorPrimaries::Bt709,
@@ -83,8 +110,45 @@ struct Running {
     /// A window capture's settle timer and its `Tick` registration: one-shot, on the executor
     /// thread's `DispatcherQueue`, so it fires there like `FrameArrived`.
     settle: Option<(DispatcherQueueTimer, i64)>,
+    /// A display capture's first-frame watch: one-shot, like `settle`.
+    watch: Option<(DispatcherQueueTimer, i64)>,
+    /// When the session started (`now_ns`).
+    started_ns: u64,
     /// The 1 ms timer period, held while this capture runs (dropped with `Running`).
     _timer: Option<TimerPeriod>,
+}
+
+/// A display captured on a thread with a method after WGC.
+struct ThreadRun {
+    control: Arc<Control>,
+    /// The 1 ms timer period, held while this capture runs.
+    _timer: Option<TimerPeriod>,
+}
+
+/// Notes for the report, shared with capture threads.
+#[derive(Default)]
+pub struct Notes(Mutex<Vec<String>>);
+
+impl Notes {
+    fn lock(&self) -> MutexGuard<'_, Vec<String>> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn note(&self, note: String) {
+        self.lock().push(note);
+    }
+
+    /// A note, unless the same one was already made (a failure retried every frame).
+    pub fn note_once(&self, note: String) {
+        let mut notes = self.lock();
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
+
+    pub fn all(&self) -> Vec<String> {
+        self.lock().clone()
+    }
 }
 
 /// What a capture shows.
@@ -100,12 +164,20 @@ struct Capture {
     spec: CaptureSpec,
     source: Source,
     events: Arc<dyn CaptureEvents>,
-    item: GraphicsCaptureItem,
+    /// WGC's capture item; `None` for a display WGC was passed over for (`wgc_skip`).
+    item: Option<GraphicsCaptureItem>,
+    /// Why WGC was passed over when the capture opened.
+    wgc_skip: Option<CaptureSkip>,
     /// The frame pool's size and when it adopts a new one.
     sizes: SizeTracker,
     /// `source_gone` was reported: it is reported once, whoever notices first.
     gone_reported: bool,
+    /// WGC delivered a frame.
+    first_frame: bool,
     running: Option<Running>,
+    /// The capture thread, when a later method captures the display.
+    thread: Option<ThreadRun>,
+    in_effect: Arc<Mutex<CaptureInEffect>>,
 }
 
 /// What a capture did about its source's size, for a report.
@@ -145,9 +217,53 @@ pub struct WgcCapture {
     outputs: Vec<OutputDesc>,
     state: Mutex<State>,
     me: Weak<WgcCapture>,
-    /// Notes for the report (border or cursor settings the OS refused).
-    notes: Mutex<Vec<String>>,
+    /// Notes for the report (border or cursor settings the OS refused, the capture method).
+    notes: Arc<Notes>,
     sizes: Mutex<SizeLog>,
+    /// The methods a display may use (`set_capture_choice`).
+    choice: Mutex<CaptureChoice>,
+    /// A failure injected into WGC (`inject_wgc_failure`).
+    injected: Mutex<Option<InjectedWgcFailure>>,
+    /// What the capture started last uses.
+    last: Mutex<Option<Arc<Mutex<CaptureInEffect>>>>,
+    /// Capture threads, joined only by `wait_threads`.
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn hresult(e: &windows::core::Error) -> u32 {
+    e.code().0 as u32
+}
+
+/// Whether this Windows has WGC (`GraphicsCaptureSession::IsSupported`).
+fn wgc_supported() -> bool {
+    GraphicsCaptureSession::IsSupported().unwrap_or(false)
+}
+
+/// The `SurfaceInfo` of a captured BGRA frame of `size` on the device of `luid`.
+pub(super) fn capture_info(
+    id: SurfaceId,
+    luid: u64,
+    size: (u32, u32),
+    capture_ns: u64,
+    present_ns: Option<u64>,
+) -> SurfaceInfo {
+    SurfaceInfo {
+        id,
+        kind: SurfaceKind::D3d11Texture { adapter_luid: luid },
+        format: PixelFormat::Bgra,
+        width: size.0,
+        height: size.1,
+        color: SDR_DESKTOP,
+        capture_ns,
+        source_present_ns: present_ns,
+        dirty: None,
+        rotation: Rotation::None,
+        fence: GpuFence::None,
+    }
 }
 
 fn size_int(size: (i32, i32)) -> SizeInt32 {
@@ -225,9 +341,69 @@ impl WgcCapture {
             outputs,
             state: Mutex::new(State::default()),
             me: me.clone(),
-            notes: Mutex::new(Vec::new()),
+            notes: Arc::default(),
             sizes: Mutex::new(SizeLog::default()),
+            choice: Mutex::default(),
+            injected: Mutex::default(),
+            last: Mutex::default(),
+            threads: Mutex::default(),
         }))
+    }
+
+    /// Which methods a display may use: WGC and then its fallbacks (the default), or one
+    /// method only (the bench's `--capture`). Applies to captures opened afterwards.
+    pub fn set_capture_choice(&self, choice: CaptureChoice) {
+        *guard(&self.choice) = choice;
+    }
+
+    fn choice(&self) -> CaptureChoice {
+        *guard(&self.choice)
+    }
+
+    /// Test hook (the bench's `--fail-wgc`): WGC display and window captures started afterwards
+    /// fail to start with an `HRESULT`, or start and deliver nothing, so the fallbacks can be
+    /// exercised where WGC works.
+    pub fn inject_wgc_failure(&self, failure: Option<InjectedWgcFailure>) {
+        *guard(&self.injected) = failure;
+    }
+
+    fn injected(&self) -> Option<InjectedWgcFailure> {
+        *guard(&self.injected)
+    }
+
+    /// What the capture started last uses: the method, and the ones passed over with why.
+    /// `None` before any capture started. A host shows a fallback (`CaptureInEffect::method`
+    /// other than WGC) as it likes.
+    pub fn last_in_effect(&self) -> Option<CaptureInEffect> {
+        guard(&self.last).as_ref().map(|e| guard(e).clone())
+    }
+
+    /// What each open capture uses.
+    pub fn in_effect(&self) -> Vec<(CaptureId, CaptureInEffect)> {
+        self.lock()
+            .captures
+            .iter()
+            .map(|(id, c)| (*id, guard(&c.in_effect).clone()))
+            .collect()
+    }
+
+    /// Waits up to `timeout` for the capture threads of stopped captures to end (they end
+    /// within `capture_fallback::ACQUIRE_SLICE_MS` of their stop). True when all have. Never
+    /// call it on the executor.
+    pub fn wait_threads(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let mut threads = guard(&self.threads);
+            threads.retain(|t| !t.is_finished());
+            if threads.is_empty() {
+                return true;
+            }
+            drop(threads);
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -235,22 +411,16 @@ impl WgcCapture {
     }
 
     fn note(&self, note: String) {
-        self.notes
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(note);
+        self.notes.note(note);
     }
 
     /// A note, unless the same one was already made (a failure retried every frame).
     fn note_once(&self, note: String) {
-        let mut notes = self.notes.lock().unwrap_or_else(|p| p.into_inner());
-        if !notes.contains(&note) {
-            notes.push(note);
-        }
+        self.notes.note_once(note);
     }
 
     pub fn notes(&self) -> Vec<String> {
-        self.notes.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.notes.all()
     }
 
     /// What the captures did about their sources' sizes so far.
@@ -324,19 +494,57 @@ impl WgcCapture {
         i64::try_from(ns / 100).unwrap_or(i64::MAX)
     }
 
+    /// Starts a capture: with WGC, or with the next method where WGC was passed over at `open`
+    /// or fails to start for a display.
     fn start_capture(&self, id: CaptureId) -> Result<(), MediaError> {
+        let (has_item, wgc_skip, source) = {
+            let state = self.lock();
+            let cap = state.captures.get(&id).ok_or(MediaError::InvalidSettings)?;
+            if cap.running.is_some() || cap.thread.is_some() {
+                return Err(MediaError::InvalidSettings);
+            }
+            (cap.item.is_some(), cap.wgc_skip, cap.source)
+        };
+        if !has_item {
+            let skip = wgc_skip.ok_or(MediaError::Internal)?;
+            return self.start_thread(id, skip);
+        }
+        let Err((error, code)) = self.start_wgc(id) else {
+            return Ok(());
+        };
+        // A window has WGC only.
+        if matches!(source, Source::Window(_)) || error == MediaError::SourceGone {
+            return Err(error);
+        }
+        let skip = skip_for(code);
+        match after_failure(CaptureMethod::Wgc, skip, self.choice()) {
+            AfterFailure::Next(skip) => self.start_thread(id, skip),
+            AfterFailure::DeviceLost => Err(MediaError::DeviceLost),
+            AfterFailure::Stop(_) => Err(error),
+        }
+    }
+
+    /// Starts the capture with WGC. The error comes with the `HRESULT` it stands for.
+    fn start_wgc(&self, id: CaptureId) -> Result<(), (MediaError, u32)> {
         // `Create` needs a DispatcherQueue on this thread: the executor thread has one.
         if DispatcherQueue::GetForCurrentThread().is_err() {
-            return Err(MediaError::Unsupported);
+            return Err((MediaError::Unsupported, RPC_E_WRONG_THREAD));
+        }
+        if let Some(InjectedWgcFailure::Start(code)) = self.injected() {
+            return Err((MediaError::Internal, code));
         }
         let (item, size, spec, source) = {
             let state = self.lock();
-            let cap = state.captures.get(&id).ok_or(MediaError::InvalidSettings)?;
-            if cap.running.is_some() {
-                return Err(MediaError::InvalidSettings);
-            }
+            let cap = state
+                .captures
+                .get(&id)
+                .ok_or((MediaError::InvalidSettings, E_FAIL))?;
+            let item = cap
+                .item
+                .clone()
+                .ok_or((MediaError::InvalidSettings, E_FAIL))?;
             (
-                cap.item.clone(),
+                item,
                 size_int(cap.sizes.pool()),
                 cap.spec.clone(),
                 cap.source,
@@ -345,14 +553,14 @@ impl WgcCapture {
         let device = self
             .gpu
             .winrt_device()
-            .map_err(|_| MediaError::DeviceLost)?;
+            .map_err(|e| (MediaError::DeviceLost, hresult(&e)))?;
         let pool = Direct3D11CaptureFramePool::Create(
             &device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
             i32::from(spec.queue_depth),
             size,
         )
-        .map_err(|_| MediaError::OutOfResources)?;
+        .map_err(|e| (MediaError::OutOfResources, hresult(&e)))?;
         let me = self.me.clone();
         let handler =
             TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |pool, _| {
@@ -363,9 +571,9 @@ impl WgcCapture {
             });
         let frame_token = match pool.FrameArrived(&handler) {
             Ok(t) => t,
-            Err(_) => {
+            Err(e) => {
                 let _ = pool.Close();
-                return Err(MediaError::Internal);
+                return Err((MediaError::Internal, hresult(&e)));
             }
         };
         let me = self.me.clone();
@@ -376,23 +584,24 @@ impl WgcCapture {
             Ok(())
         });
         let closed_token = item.Closed(&closed).ok();
-        // A window's sizes settle on a timer of this thread's queue (`on_settle_timer`).
-        let settle = match source {
-            Source::Window(_) => self.settle_timer(id),
-            Source::Display(_) => None,
+        // A window's sizes settle on a timer of this thread's queue (`on_settle_timer`); a
+        // display's first frame is watched on another (`on_watch`).
+        let (settle, watch) = match source {
+            Source::Window(_) => (self.settle_timer(id), None),
+            Source::Display(_) => (None, self.watch_timer(id)),
         };
         // A start that fails past this point unregisters and closes what it made. A window that
         // closed before `Closed` was subscribed raised it to no one: what fails on its dead
         // item is a source that is gone, not an internal error.
-        let failed = || {
+        let failed = |e: &windows::core::Error| {
             if Self::window_gone(source) {
-                MediaError::SourceGone
+                (MediaError::SourceGone, hresult(e))
             } else {
-                MediaError::Internal
+                (MediaError::Internal, hresult(e))
             }
         };
         let undo = |session: Option<&GraphicsCaptureSession>| {
-            if let Some((timer, tick)) = &settle {
+            for (timer, tick) in settle.iter().chain(watch.iter()) {
                 let _ = timer.Stop();
                 let _ = timer.RemoveTick(*tick);
             }
@@ -407,9 +616,9 @@ impl WgcCapture {
         };
         let session = match pool.CreateCaptureSession(&item) {
             Ok(s) => s,
-            Err(_) => {
+            Err(e) => {
                 undo(None);
-                return Err(failed());
+                return Err(failed(&e));
             }
         };
         // The yellow capture border and the cursor are switched only where this Windows has
@@ -433,9 +642,13 @@ impl WgcCapture {
         {
             self.note(format!("MinUpdateInterval refused: {e}"));
         }
-        if session.StartCapture().is_err() {
+        if let Err(e) = session.StartCapture() {
             undo(Some(&session));
-            return Err(failed());
+            return Err(failed(&e));
+        }
+        let started_ns = now_ns();
+        if let Some((timer, _)) = &watch {
+            arm(timer, crate::capture_fallback::WGC_FIRST_FRAME_NS);
         }
         let timer = self.timer_period.then(TimerPeriod::acquire);
         let running = Running {
@@ -444,17 +657,189 @@ impl WgcCapture {
             frame_token,
             closed_token,
             settle,
+            watch,
+            started_ns,
             _timer: timer,
         };
         let mut state = self.lock();
         match state.captures.get_mut(&id) {
-            Some(cap) => cap.running = Some(running),
+            Some(cap) => {
+                cap.running = Some(running);
+                cap.first_frame = false;
+                *guard(&cap.in_effect) = CaptureInEffect::new(CaptureMethod::Wgc);
+                *guard(&self.last) = Some(cap.in_effect.clone());
+            }
             None => {
                 drop(state);
                 stop_running(running, &item);
             }
         }
         Ok(())
+    }
+
+    /// Captures the display on a thread with the methods after WGC, which was passed over for
+    /// `skip`.
+    fn start_thread(&self, id: CaptureId, skip: CaptureSkip) -> Result<(), MediaError> {
+        let (events, spec, display, in_effect) = {
+            let state = self.lock();
+            let cap = state.captures.get(&id).ok_or(MediaError::InvalidSettings)?;
+            let Source::Display(display) = cap.source else {
+                return Err(MediaError::Unsupported);
+            };
+            (
+                cap.events.clone(),
+                cap.spec.clone(),
+                display,
+                cap.in_effect.clone(),
+            )
+        };
+        let output = self
+            .outputs
+            .get(display as usize)
+            .cloned()
+            .ok_or(MediaError::SourceGone)?;
+        let choice = self.choice();
+        {
+            let mut e = guard(&in_effect);
+            *e = CaptureInEffect::new(CaptureMethod::Wgc);
+            e.passed_over.push(PassedOver {
+                method: CaptureMethod::Wgc,
+                skip,
+            });
+        }
+        let control = Control::new(spec.min_interval_ns, spec.cursor == CursorMode::Composited)?;
+        let layout_output = output.clone();
+        let params = fallback::Params {
+            id,
+            hmonitor: output.hmonitor,
+            refresh_ns: refresh_interval_ns(&output),
+            events,
+            gpu: self.gpu.clone(),
+            surfaces: self.surfaces.clone(),
+            recorder: self.recorder.clone(),
+            choice,
+            methods: order(choice)
+                .into_iter()
+                .filter(|m| *m != CaptureMethod::Wgc)
+                .collect(),
+            in_effect: in_effect.clone(),
+            notes: self.notes.clone(),
+            layout: Box::new(move |(w, h)| {
+                Some(layout_of(
+                    display,
+                    &layout_output,
+                    Some(size_int((
+                        i32::try_from(w).unwrap_or(i32::MAX),
+                        i32::try_from(h).unwrap_or(i32::MAX),
+                    ))),
+                ))
+            }),
+        };
+        let started = fallback::spawn(params, control.clone());
+        self.note(match &started {
+            Ok(_) => format!("capture: {}", guard(&in_effect).describe()),
+            Err(e) => format!(
+                "capture: no method started ({e}): {}",
+                guard(&in_effect).reasons()
+            ),
+        });
+        *guard(&self.last) = Some(in_effect);
+        let join = started?;
+        guard(&self.threads).push(join);
+        let run = ThreadRun {
+            control,
+            _timer: self.timer_period.then(TimerPeriod::acquire),
+        };
+        match self.lock().captures.get_mut(&id) {
+            Some(cap) => cap.thread = Some(run),
+            None => run.control.stop(),
+        }
+        Ok(())
+    }
+
+    /// A one-shot timer on the executor thread's `DispatcherQueue` whose tick runs `on_watch`:
+    /// a display capture's first-frame watch. Without one, a WGC session that delivers nothing
+    /// is not replaced, and a note says so.
+    fn watch_timer(&self, id: CaptureId) -> Option<(DispatcherQueueTimer, i64)> {
+        let me = self.me.clone();
+        let tick = TypedEventHandler::<DispatcherQueueTimer, IInspectable>::new(move |_, _| {
+            if let Some(me) = me.upgrade() {
+                me.on_watch(id);
+            }
+            Ok(())
+        });
+        let made = DispatcherQueue::GetForCurrentThread()
+            .and_then(|queue| queue.CreateTimer())
+            .and_then(|timer| {
+                timer.SetIsRepeating(false)?;
+                let token = timer.Tick(&tick)?;
+                Ok((timer, token))
+            });
+        match made {
+            Ok(timer) => Some(timer),
+            Err(e) => {
+                self.note(format!(
+                    "no first-frame watch ({e}): WGC is kept even if it delivers nothing"
+                ));
+                None
+            }
+        }
+    }
+
+    /// A display capture's first-frame watch fired, on the executor thread: WGC has delivered
+    /// a frame, or there is more time, or it delivered nothing and the next method takes over.
+    fn on_watch(&self, id: CaptureId) {
+        let (decision, timer) = {
+            let state = self.lock();
+            let Some(cap) = state.captures.get(&id) else {
+                return;
+            };
+            let Some(running) = cap.running.as_ref() else {
+                return;
+            };
+            (
+                first_frame(cap.first_frame, now_ns().saturating_sub(running.started_ns)),
+                running.watch.as_ref().map(|(timer, _)| timer.clone()),
+            )
+        };
+        match decision {
+            FirstFrame::Arrived => {}
+            FirstFrame::Wait(ns) => {
+                if let Some(timer) = &timer {
+                    arm(timer, ns);
+                }
+            }
+            FirstFrame::NoFrames => {
+                let skip = CaptureSkip::NoFrames;
+                if !matches!(
+                    after_failure(CaptureMethod::Wgc, skip, self.choice()),
+                    AfterFailure::Next(_)
+                ) {
+                    self.note_once(format!(
+                        "{}: {}, and no other method may be used",
+                        CaptureMethod::Wgc.name(),
+                        skip.reason()
+                    ));
+                    return;
+                }
+                // Stop the session (this tick's own timer included), then the next method.
+                let stopped = {
+                    let mut state = self.lock();
+                    state
+                        .captures
+                        .get_mut(&id)
+                        .and_then(|cap| Some((cap.running.take()?, cap.item.clone()?)))
+                };
+                let Some((running, item)) = stopped else {
+                    return;
+                };
+                stop_running(running, &item);
+                if let Err(e) = self.start_thread(id, skip) {
+                    self.note(format!("capture: no method after WGC started ({e})"));
+                    self.report_gone(id, SourceGone::Unavailable);
+                }
+            }
+        }
     }
 
     /// A one-shot timer on the calling (executor) thread's `DispatcherQueue` whose tick runs
@@ -498,6 +883,10 @@ impl WgcCapture {
             }
         }
         let Some(frame) = newest else { return };
+        if self.injected() == Some(InjectedWgcFailure::NoFrames) {
+            let _ = frame.Close();
+            return;
+        }
         let h0 = frame
             .SystemRelativeTime()
             .ok()
@@ -511,6 +900,7 @@ impl WgcCapture {
                 let _ = frame.Close();
                 return;
             };
+            cap.first_frame = true;
             let before = cap.sizes.pool();
             let decision = cap.sizes.on_frame(content, minimized, h1);
             let timer = decision
@@ -558,28 +948,14 @@ impl WgcCapture {
         let (width, height) = image_size(content, texture_size(&texture));
         let surface = self.surfaces.insert(Entry::Capture {
             texture,
-            frame,
+            hold: Hold::Wgc(frame),
             read_until: 0,
             content: (width, height),
         });
         if let Some(r) = &self.recorder {
             r.captured(surface, h0, h1, backlog);
         }
-        let info = SurfaceInfo {
-            id: surface,
-            kind: SurfaceKind::D3d11Texture {
-                adapter_luid: self.gpu.luid,
-            },
-            format: PixelFormat::Bgra,
-            width,
-            height,
-            color: SDR_DESKTOP,
-            capture_ns: h1,
-            source_present_ns: h0,
-            dirty: None,
-            rotation: Rotation::None,
-            fence: GpuFence::None,
-        };
+        let info = capture_info(surface, self.gpu.luid, (width, height), h1, h0);
         if backlog > 0 {
             // A leaf call: counts into `StatsSnapshot::capture_skipped`.
             events.skipped(id, None, u32::try_from(backlog).unwrap_or(u32::MAX));
@@ -669,6 +1045,11 @@ impl WgcCapture {
     /// The source is gone (the item's `Closed`, or a window found closed at start): reported
     /// once per capture.
     fn on_item_closed(&self, id: CaptureId) {
+        self.report_gone(id, SourceGone::Closed);
+    }
+
+    /// Reports the capture's source gone for `reason`, once per capture.
+    fn report_gone(&self, id: CaptureId, reason: SourceGone) {
         let events = {
             let mut state = self.lock();
             match state.captures.get_mut(&id) {
@@ -680,7 +1061,7 @@ impl WgcCapture {
             }
         };
         if let Some(events) = events {
-            events.source_gone(id, SourceGone::Closed);
+            events.source_gone(id, reason);
         }
     }
 
@@ -692,8 +1073,11 @@ impl WgcCapture {
             .captures
             .remove(&id)
             .ok_or(MediaError::InvalidSettings)?;
-        if let Some(r) = cap.running {
-            stop_running(r, &cap.item);
+        if let (Some(r), Some(item)) = (cap.running, &cap.item) {
+            stop_running(r, item);
+        }
+        if let Some(t) = cap.thread {
+            t.control.stop();
         }
         Ok(())
     }
@@ -702,7 +1086,7 @@ impl WgcCapture {
 /// Unregisters a running capture's handlers and closes its session and pool (its timer hold
 /// ends with it).
 fn stop_running(r: Running, item: &GraphicsCaptureItem) {
-    if let Some((timer, tick)) = &r.settle {
+    for (timer, tick) in r.settle.iter().chain(r.watch.iter()) {
         let _ = timer.Stop();
         let _ = timer.RemoveTick(*tick);
     }
@@ -773,17 +1157,47 @@ impl CaptureBackend for WgcCapture {
         if spec.adapter_luid.is_some_and(|l| l != self.gpu.luid) {
             return Err(MediaError::Unsupported);
         }
-        let (source, item) = match spec.target {
+        let choice = self.choice();
+        let (source, item, wgc_skip, size) = match spec.target {
             CaptureTarget::Display { display_id } | CaptureTarget::Region { display_id, .. } => {
                 let output = self
                     .outputs
                     .get(display_id as usize)
                     .ok_or(MediaError::SourceGone)?;
-                let item = capture_item_for_monitor(output.hmonitor)
-                    .map_err(|_| MediaError::SourceGone)?;
-                (Source::Display(display_id), item)
+                // WGC where it may be used and works; otherwise the capture opens for the next
+                // method, which `start` starts.
+                let made = if !order(choice).contains(&CaptureMethod::Wgc) {
+                    Err(CaptureSkip::Forced)
+                } else if !wgc_supported() {
+                    Err(CaptureSkip::NotSupported)
+                } else {
+                    capture_item_for_monitor(output.hmonitor).map_err(|e| skip_for(hresult(&e)))
+                };
+                let (item, skip) = match made {
+                    Ok(item) => (Some(item), None),
+                    Err(skip) => match after_failure(CaptureMethod::Wgc, skip, choice) {
+                        AfterFailure::Next(skip) => (None, Some(skip)),
+                        AfterFailure::DeviceLost => return Err(MediaError::DeviceLost),
+                        AfterFailure::Stop(CaptureSkip::NotSupported) => {
+                            return Err(MediaError::Unsupported);
+                        }
+                        AfterFailure::Stop(_) => return Err(MediaError::SourceGone),
+                    },
+                };
+                let size = match &item {
+                    Some(item) => item.Size().map_err(|_| MediaError::SourceGone)?,
+                    None => size_int((
+                        output.desktop[2] - output.desktop[0],
+                        output.desktop[3] - output.desktop[1],
+                    )),
+                };
+                (Source::Display(display_id), item, skip, size)
             }
             CaptureTarget::Window { window_id } => {
+                // A window has WGC only.
+                if !window_allowed(choice) || !wgc_supported() {
+                    return Err(MediaError::Unsupported);
+                }
                 // An id that is no handle here is a wrong setting, and so is a window that is
                 // there but that WGC will not capture; a window that has closed is a source
                 // that is gone.
@@ -798,11 +1212,11 @@ impl CaptureBackend for WgcCapture {
                         MediaError::SourceGone
                     }
                 })?;
-                (Source::Window(handle), item)
+                let size = item.Size().map_err(|_| MediaError::SourceGone)?;
+                (Source::Window(handle), Some(item), None, size)
             }
             _ => return Err(MediaError::Unsupported),
         };
-        let size = item.Size().map_err(|_| MediaError::SourceGone)?;
         // A window's sizes settle before the pool follows; a display's mode change is one
         // step and is adopted at once. An item with no size yet gets a placeholder pool.
         let sizes = SizeTracker::new(
@@ -822,9 +1236,13 @@ impl CaptureBackend for WgcCapture {
                 source,
                 events,
                 item,
+                wgc_skip,
                 sizes,
                 gone_reported: false,
+                first_frame: false,
                 running: None,
+                thread: None,
+                in_effect: Arc::new(Mutex::new(CaptureInEffect::new(CaptureMethod::Wgc))),
             },
         );
         Ok(id)
@@ -850,7 +1268,7 @@ impl CaptureBackend for WgcCapture {
     }
 
     fn update(&self, id: CaptureId, update: CaptureUpdate, op: OpToken) {
-        let (events, session, region, source) = {
+        let (events, session, control, region, source) = {
             let state = self.lock();
             let Some(cap) = state.captures.get(&id) else {
                 return;
@@ -858,6 +1276,7 @@ impl CaptureBackend for WgcCapture {
             (
                 cap.events.clone(),
                 cap.running.as_ref().map(|r| r.session.clone()),
+                cap.thread.as_ref().map(|t| t.control.clone()),
                 matches!(cap.spec.target, CaptureTarget::Region { .. }),
                 cap.source,
             )
@@ -867,6 +1286,13 @@ impl CaptureBackend for WgcCapture {
         // executor crops the new rect from the next convert on. A window has no region.
         if update.region.is_some() && !region {
             error = Some(MediaError::Unsupported);
+        } else if let Some(control) = control {
+            if let Some(ns) = update.min_interval_ns {
+                control.set_min_interval(ns);
+            }
+            if let Some(cursor) = update.cursor {
+                control.set_cursor(cursor == CursorMode::Composited);
+            }
         } else if let Some(session) = session {
             if let Some(ns) = update.min_interval_ns
                 && session

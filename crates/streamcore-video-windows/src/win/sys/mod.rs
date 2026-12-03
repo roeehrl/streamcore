@@ -7,6 +7,7 @@
 
 pub mod com;
 pub mod d3d;
+pub mod dupl;
 pub mod hwnd;
 pub mod mf;
 pub mod mfdiag;

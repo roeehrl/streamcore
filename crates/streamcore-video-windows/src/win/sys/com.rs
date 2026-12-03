@@ -92,6 +92,11 @@ fn qpc_frequency() -> u64 {
     })
 }
 
+/// QPC ticks (as Desktop Duplication's `LastPresentTime` gives them) in nanoseconds.
+pub fn qpc_ticks_to_ns(ticks: i64) -> u64 {
+    qpc_to_ns(u64::try_from(ticks).unwrap_or(0), qpc_frequency())
+}
+
 /// Host-monotonic time in nanoseconds: QPC ticks x 10^9 / QPC frequency (the clock of
 /// `SystemRelativeTime`, VIDEO-THREADING.md "Clocks").
 pub fn now_ns() -> u64 {
