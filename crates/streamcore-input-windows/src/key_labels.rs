@@ -1,15 +1,18 @@
 //! Labels a host shows for keys in its own interface (a shortcut list, a key it asks the user to
 //! press), in the language of the layout the keys go to:
 //!
-//! - **Key names** as Windows shows them on that layout (`GetKeyNameTextW`): "Strg" and "Entf"
-//!   on a German layout where a US one says "Ctrl" and "Delete". By HID usage, for every key with
-//!   a scan code, the modifiers included.
+//! - **Key names** as Windows shows them on that layout (what `GetKeyNameTextW` answers on a
+//!   thread with that layout): "Strg" and "Entf" on a German layout where a US one says "Ctrl"
+//!   and "Delete". By HID usage, for every key with a scan code, the modifiers included. Read
+//!   from the layout's own file, so no layout is activated anywhere and it works the same from a
+//!   host in the background (see [`layout_key_labels`]).
 //! - **AltGr characters**: what each character key types with AltGr (Ctrl and Alt), alone and
 //!   with Shift, so a host can label "@" on a German layout as AltGr+Q. [`layout_info`] labels
 //!   only the plain and shifted characters; these are the rest.
 //!
-//! The rules (which keys, the name call's parameter, how the labels are put together) are
-//! portable and tested on every platform; the reads are built on Windows only.
+//! The rules (which keys, the name call's parameter, how a name is found in a layout's tables,
+//! how the labels are put together) are portable and tested on every platform; the reads are
+//! built on Windows only.
 //!
 //! [`layout_info`]: crate::desktop::layout_info
 
@@ -71,6 +74,64 @@ pub fn key_name_param(scan: u16) -> i32 {
     }
 }
 
+/// The key names a keyboard layout file lists (its `KBDTABLES`): names by scan code for keys
+/// without and with the E0 prefix (`pKeyNames`, `pKeyNamesExt`), and the names of its dead keys,
+/// each the accent followed by its name (`pKeyNamesDead`: "´" then "AKUT").
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct NameTable {
+    pub(crate) plain: Vec<(u8, String)>,
+    pub(crate) extended: Vec<(u8, String)>,
+    pub(crate) dead: Vec<String>,
+}
+
+/// `MapVirtualKeyExW`'s answer for `MAPVK_VK_TO_CHAR` marks a dead key with its top bit.
+const DEAD_KEY_BIT: u32 = 0x8000_0000;
+
+/// A key's name the way `GetKeyNameTextW` finds it in the layout: the name the table lists for
+/// its scan code (0xE0xx for an extended key, looked up among the extended names); else, for a
+/// key that types a character, that character as `MapVirtualKeyExW(MAPVK_VK_TO_CHAR)` gives it
+/// (`character`: 0 for none, the top bit set for a dead key), a dead key named by its entry
+/// among the dead-key names, or by its accent when it has none.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn key_name(
+    table: &NameTable,
+    scan: u16,
+    character: impl FnOnce(u16) -> u32,
+) -> Option<String> {
+    let code = (scan & 0xFF) as u8;
+    let names = if scan & 0xFF00 == 0xE000 {
+        &table.extended
+    } else {
+        &table.plain
+    };
+    if let Some((_, name)) = names.iter().find(|(vsc, _)| *vsc == code) {
+        return Some(name.clone());
+    }
+    let answer = character(scan);
+    let unit = char::from_u32(answer & 0xFFFF).filter(|c| *c != '\0')?;
+    if answer & DEAD_KEY_BIT != 0
+        && let Some(entry) = table.dead.iter().find(|entry| entry.starts_with(unit))
+    {
+        return Some(entry[unit.len_utf8()..].to_owned());
+    }
+    Some(unit.to_string())
+}
+
+/// The layout file a registered layout names ("Layout File": "KBDGR.DLL"), if it is a plain file
+/// name ending in `.dll`. It is only ever loaded from the system folder, so a path, or anything
+/// else, is refused.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn layout_file_name(value: &str) -> Option<&str> {
+    let plain = (5..=64).contains(&value.len())
+        && !value.starts_with('.')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && value.to_ascii_lowercase().ends_with(".dll");
+    plain.then_some(value)
+}
+
 fn usable(text: Option<String>) -> Option<String> {
     text.filter(|text| !text.is_empty() && !text.chars().any(char::is_control))
 }
@@ -130,22 +191,33 @@ impl LayoutId {
 
 /// The labels of the layout the focused window's keys go to (found as
 /// [`focused_layout`](crate::desktop::focused_layout) finds it). `None` when no window is in the
-/// foreground.
-///
-/// The AltGr characters are read with `ToUnicodeEx` and its flag that leaves the keyboard state
-/// alone (0x4, honoured by Windows 10 1607 and later), so asking about a dead key does not leave
-/// it pending for the next key the user types. The names are read on a short-lived thread of
-/// this call's own, which activates the layout for itself alone (`GetKeyNameTextW` names keys in
-/// the calling thread's layout); no other thread's layout changes. It asks about every key, so
-/// poll [`focused_layout_id`](crate::desktop::focused_layout_id) and call this when that changes.
+/// foreground. Read as [`layout_key_labels`] reads them. It asks about every key, so poll
+/// [`focused_layout_id`](crate::desktop::focused_layout_id) and call this when that changes.
 #[cfg(windows)]
 pub fn focused_key_labels() -> Option<KeyLabels> {
     let layout = crate::win::sys::layout::focused_window_layout()?;
     Some(read(&layout))
 }
 
-/// The labels of a loaded layout, as [`focused_key_labels`] reads them. A layout that is not
-/// loaded (any more) has no names and no AltGr characters.
+/// The labels of a loaded layout. A layout that is not loaded (any more) has no names and no
+/// AltGr characters.
+///
+/// **No layout is activated**, for this thread or any other, so it reads the same whether or not
+/// the host owns the focused window. (`GetKeyNameTextW` names keys only in the calling thread's
+/// active layout, and since Windows 8 activating a layout is tied to owning the focused window
+/// and can apply to the whole system, so it is not used.)
+///
+/// - **Names**: from the layout's own file, the one its registry entry names under
+///   `HKLM\SYSTEM\CurrentControlSet\Control\Keyboard Layouts`, loaded from the system folder
+///   for the call and unloaded again; its `KbdLayerDescriptor` export gives the tables
+///   `GetKeyNameTextW` reads, and a name is found by its rule: the name listed for the scan
+///   code; else the character the key types (`MapVirtualKeyExW` on the layout), a dead key by
+///   the name listed for its accent. No names (an empty map) when the layout has no registry
+///   entry or file, the file cannot be loaded, or in a 32-bit build, whose layout files may lay
+///   their tables out for 64 bits.
+/// - **AltGr characters**: `ToUnicodeEx` on the layout, with its flag that leaves the keyboard
+///   state alone (0x4, honoured by Windows 10 1607 and later), so asking about a dead key does
+///   not leave it pending for the next key the user types.
 #[cfg(windows)]
 pub fn layout_key_labels(layout: LayoutId) -> KeyLabels {
     read(&crate::win::sys::layout::Win32Layout::from_handle(layout.0))
@@ -154,7 +226,7 @@ pub fn layout_key_labels(layout: LayoutId) -> KeyLabels {
 #[cfg(windows)]
 fn read(layout: &crate::win::sys::layout::Win32Layout) -> KeyLabels {
     describe_keys(layout, |scans| {
-        crate::win::sys::key_names::key_names(layout.handle(), scans)
+        crate::win::sys::key_names::key_names(layout, scans)
     })
 }
 
@@ -202,6 +274,80 @@ mod tests {
                 0,
                 "{hid:#x}"
             );
+        }
+    }
+
+    /// A few of a German layout file's names.
+    fn german_names() -> NameTable {
+        NameTable {
+            plain: vec![
+                (0x01, "ESC".to_owned()),
+                (0x1D, "STRG".to_owned()),
+                (0x4D, "ZEHNERTASTATUR 6".to_owned()),
+            ],
+            extended: vec![(0x1D, "STRG-RECHTS".to_owned()), (0x53, "ENTF".to_owned())],
+            dead: vec!["\u{b4}AKUT".to_owned(), "^ZIRKUMFLEX".to_owned()],
+        }
+    }
+
+    #[test]
+    fn a_name_is_the_tables_then_the_character_then_the_dead_keys_name() {
+        let table = german_names();
+        let none = |_| 0;
+        assert_eq!(key_name(&table, 0x1D, none).as_deref(), Some("STRG"));
+        assert_eq!(
+            key_name(&table, 0xE01D, none).as_deref(),
+            Some("STRG-RECHTS")
+        );
+        assert_eq!(key_name(&table, 0xE053, none).as_deref(), Some("ENTF"));
+        // Keypad 6 and the right arrow share a scan code; the prefix tells them apart.
+        assert_eq!(
+            key_name(&table, 0x4D, none).as_deref(),
+            Some("ZEHNERTASTATUR 6")
+        );
+        assert_eq!(key_name(&table, 0xE04D, none), None);
+        // A character key is named by the character, asked for its own scan code.
+        assert_eq!(
+            key_name(&table, 0x10, |scan| if scan == 0x10 { 0x51 } else { 0 }).as_deref(),
+            Some("Q")
+        );
+        assert_eq!(key_name(&table, 0x27, |_| 0xD6).as_deref(), Some("\u{d6}"));
+        // A dead key by its entry among the dead-key names, or by its accent without one.
+        assert_eq!(
+            key_name(&table, 0x29, |_| DEAD_KEY_BIT | 0x5E).as_deref(),
+            Some("ZIRKUMFLEX")
+        );
+        assert_eq!(
+            key_name(&table, 0x0D, |_| DEAD_KEY_BIT | 0xB4).as_deref(),
+            Some("AKUT")
+        );
+        assert_eq!(
+            key_name(&table, 0x0D, |_| DEAD_KEY_BIT | 0x60).as_deref(),
+            Some("`")
+        );
+        // A name in the table wins over the character.
+        assert_eq!(key_name(&table, 0x01, |_| 0x1B).as_deref(), Some("ESC"));
+        assert_eq!(key_name(&NameTable::default(), 0x01, none), None);
+    }
+
+    #[test]
+    fn only_a_plain_dll_name_is_a_layout_file() {
+        for good in ["KBDGR.DLL", "kbdus.dll", "KBDUSX.DLL", "kbd_a-1.Dll"] {
+            assert_eq!(layout_file_name(good), Some(good), "{good:?}");
+        }
+        for bad in [
+            "",
+            ".dll",
+            "KBDGR",
+            "KBDGR.DLL.txt",
+            r"C:\Windows\System32\KBDGR.DLL",
+            r"..\KBDGR.DLL",
+            "sub/KBDGR.DLL",
+            "KBD GR.DLL",
+            "KBDGR.DLL ",
+            "\u{e9}KBD.DLL",
+        ] {
+            assert_eq!(layout_file_name(bad), None, "{bad:?}");
         }
     }
 
@@ -325,6 +471,18 @@ mod tests {
             // Every layout names its letters and Escape.
             assert!(labels.names.contains_key(&0x04));
             assert!(labels.name(NamedKey::Escape).is_some());
+        }
+
+        /// The names read from the layout file are the ones `GetKeyNameTextW` gives on a thread
+        /// whose layout that is: this one's, which needs no activation.
+        #[test]
+        fn the_layout_files_names_are_windows_own() {
+            let scans: Vec<u16> = named_keys().map(keys::hid_to_scan).collect();
+            let (layout, windows) = crate::win::sys::key_names::calling_thread_names(&scans);
+            let ours = layout_key_labels(LayoutId::from_raw(layout));
+            let theirs = describe_keys(&crate::layout::testing::FakeLayout::us(), |_| windows);
+            assert!(!ours.names.is_empty(), "no names for {layout:#x}");
+            assert_eq!(ours.names, theirs.names, "layout {layout:#x}");
         }
     }
 }
