@@ -32,6 +32,13 @@ pub trait KeyLayout {
     fn dead_key(&self, _vk: u16, _scan: u16, _shift: bool) -> Option<String> {
         None
     }
+    /// What the key types with AltGr (Ctrl and Alt) held, Shift up or down: the character, or
+    /// for a dead key the accent it starts; `None` when it types nothing. Read with the keyboard
+    /// state left alone, so asking never starts or ends a dead key. Only a description of the
+    /// layout asks; a layout that cannot tell answers `None`.
+    fn alt_gr(&self, _vk: u16, _scan: u16, _shift: bool) -> Option<String> {
+        None
+    }
     /// The layout's name, for telling the user a key is not on it.
     fn name(&self) -> String;
 }
@@ -563,6 +570,15 @@ pub(crate) mod testing {
                 shift
             };
             typed(u8::from(effective)).map(String::from)
+        }
+
+        /// The keys listed with shift state 6 (Ctrl+Alt), or 7 with Shift.
+        fn alt_gr(&self, vk: u16, _scan: u16, shift: bool) -> Option<String> {
+            let state = if shift { 7 } else { 6 };
+            self.keys
+                .iter()
+                .find(|k| k.1 == vk && k.3 == state)
+                .map(|k| k.0.to_string())
         }
 
         fn name(&self) -> String {

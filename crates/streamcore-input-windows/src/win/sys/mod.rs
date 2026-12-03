@@ -7,5 +7,6 @@
 pub mod activation;
 pub mod desktop;
 pub mod input;
+pub mod key_names;
 pub mod layout;
 pub mod pointer;
