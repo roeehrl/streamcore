@@ -1,6 +1,6 @@
 //! A display captured on a thread of its own, with the methods after WGC (design doc 4.2:
-//! Desktop Duplication when WGC shows nothing, GDI when neither can). `WgcCapture` starts one when WGC is not
-//! supported, fails to start, or delivers no first frame; the rules are in
+//! Desktop Duplication when WGC shows nothing, GDI when neither can). `WgcCapture` starts one
+//! when WGC is not supported, fails to start, or delivers no first frame; the rules are in
 //! [`crate::capture_fallback`].
 //!
 //! [`spawn`] returns at once: the thread opens the first method that works and reports that
