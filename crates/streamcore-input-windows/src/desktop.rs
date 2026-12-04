@@ -111,11 +111,14 @@ pub struct ForegroundApp {
     /// [`AppWindow::content`].
     pub window: WindowId,
     /// The window [`running_apps`] lists for the foreground window: from it along its owners,
-    /// the first that asks for a taskbar button of its own (`WS_EX_APPWINDOW`) or has no owner
-    /// (see [`listed_entry_of`]): a modal dialog's main window, a legacy app's taskbar window,
-    /// or a legacy app's main window with a button of its own when a dialog of it is in front.
-    /// That window may still not be listed (it may be hidden or have no title).
-    pub entry: WindowId,
+    /// the first that the list has (see [`listed_entry_of`]): the foreground window itself, a
+    /// modal dialog's main window, a legacy app's taskbar window, or a legacy app's main window
+    /// with a button of its own when a dialog of it is in front. `None` when neither the
+    /// window nor any of its owners is listed (an unowned tool window, a window the shell
+    /// draws, a window being shown or closed), so a host never looks for an entry the list
+    /// does not have. The list itself is read at another moment, so a host compares it with a
+    /// list taken at about the same time.
+    pub entry: Option<WindowId>,
 }
 
 impl ForegroundApp {
@@ -148,7 +151,10 @@ pub struct AppWindow {
     /// different one), so call [`resolve_content`] with `window` again after [`activate`] or
     /// [`restore_window`], before streaming or placing it. For such an app
     /// [`ForegroundApp::window`] is usually this window and [`ForegroundApp::entry`] is
-    /// `window`.
+    /// `Some(window)`.
+    ///
+    /// It had an area when the list was taken; read its [`window_bounds`] for where it is now,
+    /// which may be nowhere (see there).
     pub content: WindowId,
 }
 
@@ -279,57 +285,87 @@ pub fn is_empty_size(width: i64, height: i64) -> bool {
 /// minimizes), so for it a hidden window counts too. But such an app also owns forms it has
 /// never shown (an options dialog, a splash screen) that may be larger than its main window, so
 /// the window it last activated (`last_active`, from `GetLastActivePopup`) comes first when it
-/// is one of `owned` and qualifies (not a tool window, not listed, with an area); only otherwise
-/// the largest. Its content is then the window it will show again, to stream and place once it
-/// is restored. `last_active` is not used for an entry that is not minimized: the windows it
-/// shows are the ones it shows.
+/// qualifies (not a tool window, not listed, with an area); only otherwise the largest.
+/// `last_active` may be owned by the entry directly or through other windows (a dialog of the
+/// main form, a form owned by a hidden one: Windows tracks the last active window of the whole
+/// tree of windows an unowned window owns); the caller passes it only when its owners lead to
+/// the entry ([`owned_through`]), weighed as `owned` is. Its content is then the window it will
+/// show again, to stream and place once it is restored. `last_active` is not used for an entry
+/// that is not minimized: the windows it shows are the ones it shows.
 ///
 /// `owned` is front to back.
 pub fn entry_content(
     owned: impl IntoIterator<Item = OwnedWindow>,
     minimized: bool,
-    last_active: Option<WindowId>,
+    last_active: Option<OwnedWindow>,
 ) -> Option<WindowId> {
-    let mut best: Option<OwnedWindow> = None;
-    for candidate in owned {
-        if (!candidate.shown && !minimized)
-            || candidate.tool
-            || candidate.listed
-            || candidate.area == 0
-        {
-            continue;
-        }
-        if minimized && last_active == Some(candidate.window) {
-            return Some(candidate.window);
-        }
-        if best.is_none_or(|b| candidate.area > b.area) {
-            best = Some(candidate);
-        }
+    let qualifies = |candidate: &OwnedWindow| {
+        (candidate.shown || minimized)
+            && !candidate.tool
+            && !candidate.listed
+            && candidate.area != 0
+    };
+    if minimized && let Some(last) = last_active.filter(qualifies) {
+        return Some(last.window);
     }
-    best.map(|content| content.window)
+    owned
+        .into_iter()
+        .filter(qualifies)
+        .fold(None, |best: Option<OwnedWindow>, candidate| {
+            if best.is_none_or(|b| candidate.area > b.area) {
+                Some(candidate)
+            } else {
+                best
+            }
+        })
+        .map(|content| content.window)
 }
 
 /// The window [`running_apps`] lists for `window` ([`ForegroundApp::entry`]): from `window`
-/// along its owners (`GW_OWNER`), the first that asks for a taskbar button of its own
-/// (`WS_EX_APPWINDOW`) or has no owner. `read` gives a window's extended style and owner. The
-/// walk stops after [`MAX_OWNER_CHAIN`] steps, at the window reached, so a chain Windows
-/// reports in a loop cannot hold the caller.
+/// along its owners (`GW_OWNER`, which `owner` reads), the first that `listed` says the list
+/// has; `None` when none of them is.
+///
+/// [`listed_entry`] passes the test [`running_apps`] makes, so the two agree: the switcher rule
+/// ([`is_switcher_window`]: visible, not cloaked, titled, not the shell's desktop, and either
+/// `WS_EX_APPWINDOW` or unowned and neither a tool window nor one that cannot be activated), a
+/// process behind the window, and for a window with no area, a window it shows
+/// ([`entry_content`]). So a dialog maps to the main window it belongs to, a legacy app's main
+/// window to its empty taskbar window, and a main window with a button of its own to itself;
+/// and an unowned tool window, a cloaked window or a window whose owners are none of them
+/// listed maps to `None` rather than to a window the list does not have.
+///
+/// At most [`MAX_OWNER_CHAIN`] owners are followed, so a chain Windows reports in a loop cannot
+/// hold the caller; a longer one ends in `None`.
 pub fn listed_entry_of(
     window: WindowId,
-    mut read: impl FnMut(WindowId) -> (u32, Option<WindowId>),
-) -> WindowId {
-    let mut at = window;
-    for _ in 0..MAX_OWNER_CHAIN {
-        let (ex_style, owner) = read(at);
-        match owner {
-            Some(owner) if ex_style & WS_EX_APPWINDOW == 0 => at = owner,
-            _ => return at,
-        }
-    }
-    at
+    mut listed: impl FnMut(WindowId) -> bool,
+    owner: impl FnMut(WindowId) -> Option<WindowId>,
+) -> Option<WindowId> {
+    owner_chain(window, owner).find(|at| listed(*at))
 }
 
-/// How many owners [`listed_entry_of`] follows at most.
+/// Whether `window` is owned by `entry`, directly or through windows that `entry` owns:
+/// following `window`'s owners (`GW_OWNER`, which `owner` reads), at most [`MAX_OWNER_CHAIN`]
+/// of them, reaches `entry`. A window is not owned through itself. For the window a minimized
+/// entry last activated (see [`entry_content`]).
+pub fn owned_through(
+    window: WindowId,
+    entry: WindowId,
+    owner: impl FnMut(WindowId) -> Option<WindowId>,
+) -> bool {
+    window != entry && owner_chain(window, owner).skip(1).any(|at| at == entry)
+}
+
+/// `window`, then its owner, that window's owner and so on: at most [`MAX_OWNER_CHAIN`] owners
+/// after `window`.
+fn owner_chain(
+    window: WindowId,
+    mut owner: impl FnMut(WindowId) -> Option<WindowId>,
+) -> impl Iterator<Item = WindowId> {
+    std::iter::successors(Some(window), move |at| owner(*at)).take(MAX_OWNER_CHAIN + 1)
+}
+
+/// How many owners [`listed_entry_of`] and [`owned_through`] follow at most.
 pub const MAX_OWNER_CHAIN: usize = 32;
 
 // ---------------------------------------------------------------------------------------------
@@ -982,7 +1018,10 @@ fn window_process(window: WindowId) -> Option<(u32, Option<PathBuf>)> {
 /// changes, and for as long as the workstation is locked or a secure desktop has the input.
 ///
 /// The title is read without sending the window a message (`InternalGetWindowText`), so a window
-/// that has stopped responding cannot stall the call.
+/// that has stopped responding cannot stall the call. [`ForegroundApp::entry`] is found as
+/// [`listed_entry`] finds it, with the same tests as [`running_apps`] (none of which sends a
+/// message either); for an app whose entry has no area that includes reading the top-level
+/// windows.
 #[cfg(windows)]
 pub fn foreground_app() -> Option<ForegroundApp> {
     let window = sys::desktop::foreground_window()?;
@@ -998,13 +1037,17 @@ pub fn foreground_app() -> Option<ForegroundApp> {
 }
 
 /// The window [`running_apps`] lists for `window` (see [`listed_entry_of`]): for matching a
-/// window that is not listed itself, such as a dialog, with its entry. `window` itself for a
-/// window that has closed.
+/// window that is not listed itself, such as a dialog, with its entry. Each window along the
+/// owners is tested as [`running_apps`] tests it, read now. `None` for a window that has closed,
+/// and for one whose owners are none of them listed.
 #[cfg(windows)]
-pub fn listed_entry(window: WindowId) -> WindowId {
-    listed_entry_of(window, |at| {
-        (sys::desktop::ex_style(at), sys::desktop::owner(at))
-    })
+pub fn listed_entry(window: WindowId) -> Option<WindowId> {
+    let shell = sys::desktop::shell_window();
+    listed_entry_of(
+        window,
+        |at| listing(at, None, shell).is_some(),
+        sys::desktop::owner,
+    )
 }
 
 /// The application windows a switcher would list, front to back (Windows' own Z order): the
@@ -1030,6 +1073,14 @@ pub fn listed_entry(window: WindowId) -> WindowId {
 /// what is reported.
 ///
 /// Icons are not read here.
+///
+/// **A snapshot.** Each window is tested once, as the list is taken, and the area test is on
+/// the outer rectangle (`GetWindowRect`), not on the frame DWM draws. So a listed window's
+/// content can have no area by the time a host reads its [`window_bounds`]: a window being
+/// shown, closed or laid out (a system prompt such as "Windows Security" has been listed and
+/// then read with an empty frame and client area). The list keeps such a window, since it is
+/// one the user can switch to; its bounds then have no [`target`](WindowBounds::target), and a
+/// host waits for one before it streams the window or maps input onto it.
 #[cfg(windows)]
 pub fn running_apps() -> Vec<AppWindow> {
     let shell = sys::desktop::shell_window();
@@ -1038,12 +1089,11 @@ pub fn running_apps() -> Vec<AppWindow> {
         .iter()
         .copied()
         .filter_map(|window| {
-            let title = sys::desktop::window_title(window);
-            if !is_switcher_window(&switcher_facts(window, &title, shell)) {
-                return None;
-            }
-            let minimized = sys::desktop::is_minimized(window);
-            let content = content_of(window, minimized, &windows, shell)?;
+            let Listing {
+                title,
+                minimized,
+                content,
+            } = listing(window, Some(&windows), shell)?;
             let (pid, exe_path) = window_process(window)?;
             Some(AppWindow {
                 window,
@@ -1055,6 +1105,37 @@ pub fn running_apps() -> Vec<AppWindow> {
             })
         })
         .collect()
+}
+
+/// What [`running_apps`] lists a window with.
+#[cfg(windows)]
+struct Listing {
+    title: String,
+    minimized: bool,
+    content: WindowId,
+}
+
+/// Whether [`running_apps`] lists `window`, and with what: it passes the switcher rule, has a
+/// process, and shows something ([`content_of`]). `windows` is the top-level windows, when they
+/// have been read already; they are read here only for an entry with no area.
+#[cfg(windows)]
+fn listing(
+    window: WindowId,
+    windows: Option<&[WindowId]>,
+    shell: Option<WindowId>,
+) -> Option<Listing> {
+    let title = sys::desktop::window_title(window);
+    if !is_switcher_window(&switcher_facts(window, &title, shell)) {
+        return None;
+    }
+    sys::desktop::window_process(window)?;
+    let minimized = sys::desktop::is_minimized(window);
+    let content = content_of(window, minimized, windows, shell)?;
+    Some(Listing {
+        title,
+        minimized,
+        content,
+    })
 }
 
 /// What [`is_switcher_window`] decides on, read for a window whose title is `title`.
@@ -1084,22 +1165,26 @@ pub fn resolve_content(entry: WindowId) -> Option<WindowId> {
     content_of(
         entry,
         sys::desktop::is_minimized(entry),
-        &sys::desktop::top_level_windows(),
+        None,
         sys::desktop::shell_window(),
     )
 }
 
-/// [`resolve_content`] with the window's state and the top-level windows already read.
+/// [`resolve_content`] with the window's state already read, and the top-level windows when
+/// they have been (otherwise they are read here, only for an entry with no area).
 ///
 /// An entry is empty when its outer rectangle is, or, minimized, when its normal (restored)
 /// rectangle is: a minimized window's own rectangle is the small one Windows parks it in. Both
 /// are plain reads with no change of DPI context, because a size that is zero is zero in every
 /// DPI's units, and they come after every other test `running_apps` makes.
+///
+/// A minimized entry's last active window counts when the entry owns it directly or through
+/// other windows ([`owned_through`]).
 #[cfg(windows)]
 fn content_of(
     window: WindowId,
     minimized: bool,
-    windows: &[WindowId],
+    windows: Option<&[WindowId]>,
     shell: Option<WindowId>,
 ) -> Option<WindowId> {
     if !sys_size(window, minimized).is_some_and(|(w, h)| is_empty_size(w, h)) {
@@ -1107,8 +1192,18 @@ fn content_of(
     }
     let last_active = if minimized {
         sys::desktop::last_active_popup(window)
+            .filter(|popup| owned_through(*popup, window, sys::desktop::owner))
+            .map(|popup| weigh(popup, shell))
     } else {
         None
+    };
+    let read;
+    let windows = match windows {
+        Some(windows) => windows,
+        None => {
+            read = sys::desktop::top_level_windows();
+            &read
+        }
     };
     entry_content(owned_by(window, windows, shell), minimized, last_active)
 }
@@ -1119,20 +1214,24 @@ fn owned_by(owner: WindowId, windows: &[WindowId], shell: Option<WindowId>) -> V
     windows
         .iter()
         .filter(|w| sys::desktop::owner(**w) == Some(owner))
-        .map(|&window| {
-            let title = sys::desktop::window_title(window);
-            let facts = switcher_facts(window, &title, shell);
-            OwnedWindow {
-                window,
-                shown: facts.visible && !facts.cloaked,
-                tool: facts.ex_style & WS_EX_TOOLWINDOW != 0,
-                area: sys_size(window, sys::desktop::is_minimized(window)).map_or(0, |(w, h)| {
-                    u64::try_from(w.max(0).saturating_mul(h.max(0))).unwrap_or(0)
-                }),
-                listed: is_switcher_window(&facts),
-            }
-        })
+        .map(|&window| weigh(window, shell))
         .collect()
+}
+
+/// A window an entry owns, as [`entry_content`] weighs it.
+#[cfg(windows)]
+fn weigh(window: WindowId, shell: Option<WindowId>) -> OwnedWindow {
+    let title = sys::desktop::window_title(window);
+    let facts = switcher_facts(window, &title, shell);
+    OwnedWindow {
+        window,
+        shown: facts.visible && !facts.cloaked,
+        tool: facts.ex_style & WS_EX_TOOLWINDOW != 0,
+        area: sys_size(window, sys::desktop::is_minimized(window)).map_or(0, |(w, h)| {
+            u64::try_from(w.max(0).saturating_mul(h.max(0))).unwrap_or(0)
+        }),
+        listed: is_switcher_window(&facts),
+    }
 }
 
 /// A window's size with no change of DPI context: its outer rectangle's, or for a minimized
@@ -1200,6 +1299,13 @@ pub fn activate(window: WindowId) -> bool {
 /// Windows refuses v2 (1607). Where it refuses both, nothing is changed and the client area is
 /// in the calling thread's own units: physical pixels if the host process is per-monitor aware,
 /// otherwise scaled ones on a scaled display. The frame is right in every case.
+///
+/// **A window with no area.** The frame (and with it the client area) is empty for a window
+/// that has no area now, as DWM draws it: one being shown, closed or laid out, even one that
+/// [`running_apps`] listed a moment before (see there; a system prompt has been seen doing
+/// this). That is what is there, not an error, so it is reported as it is:
+/// [`WindowBounds::target`] is then `None`, and a host waits for a frame with an area before
+/// it streams the window or maps input onto it.
 ///
 /// `None` for a window that has closed, and for one the compositor does not draw.
 #[cfg(windows)]
@@ -2242,20 +2348,9 @@ mod tests {
         let options = hidden(0x40, 1600 * 1000);
         let (main, dialog) = (hidden(0x20, 800 * 600), hidden(0x30, 300 * 200));
         let all = [options, dialog, main];
-        assert_eq!(
-            entry_content(all, true, Some(main.window)),
-            Some(main.window)
-        );
-        assert_eq!(
-            entry_content(all, true, Some(dialog.window)),
-            Some(dialog.window)
-        );
-        // No last active window of its own (the entry itself, or one it does not own): the
-        // largest.
-        assert_eq!(
-            entry_content(all, true, Some(WindowId(0x10))),
-            Some(options.window)
-        );
+        assert_eq!(entry_content(all, true, Some(main)), Some(main.window));
+        assert_eq!(entry_content(all, true, Some(dialog)), Some(dialog.window));
+        // No last active window it owns (see owned_through): the largest.
         assert_eq!(entry_content(all, true, None), Some(options.window));
         // A last active window that does not qualify is passed over.
         let palette = OwnedWindow {
@@ -2263,18 +2358,83 @@ mod tests {
             ..hidden(0x50, 100)
         };
         let empty = hidden(0x60, 0);
-        for last in [palette, empty] {
+        let listed = OwnedWindow {
+            listed: true,
+            ..hidden(0x70, 100)
+        };
+        for last in [palette, empty, listed] {
             assert_eq!(
-                entry_content([options, main, last], true, Some(last.window)),
+                entry_content([options, main, last], true, Some(last)),
                 Some(options.window)
             );
         }
         // Not minimized, the last active window does not matter: what is shown does.
         let shown = owned(0x20, 800 * 600);
         assert_eq!(
-            entry_content([options, shown], false, Some(options.window)),
+            entry_content([options, shown], false, Some(options)),
             Some(shown.window)
         );
+    }
+
+    /// Owners by window, for the walks along `GW_OWNER`.
+    fn owners(pairs: &[(isize, isize)]) -> impl Fn(WindowId) -> Option<WindowId> + '_ {
+        move |w| {
+            pairs
+                .iter()
+                .find(|(window, _)| *window == w.0)
+                .map(|(_, owner)| WindowId(*owner))
+        }
+    }
+
+    #[test]
+    fn a_minimized_entry_takes_a_window_it_owns_through_another() {
+        // 0x10: a legacy app's empty taskbar window. 0x20: a form it owns, hidden. 0x30: the
+        // window the app last activated, owned by that form. 0x40: a larger form 0x10 owns and
+        // never showed. 0x50: another app's window.
+        let tree = [(0x20, 0x10), (0x30, 0x20), (0x40, 0x10), (0x50, 0x60)];
+        let owner = owners(&tree);
+        let reaches = |w| owned_through(WindowId(w), WindowId(0x10), &owner);
+        assert!(reaches(0x20) && reaches(0x30) && reaches(0x40));
+        assert!(!reaches(0x50));
+        // The entry itself was last active, or the window has gone (no owner read).
+        assert!(!reaches(0x10));
+        assert!(!reaches(0x99));
+
+        let hidden = |window, area| OwnedWindow {
+            shown: false,
+            ..owned(window, area)
+        };
+        let (form, options, content) = (
+            hidden(0x20, 640 * 480),
+            hidden(0x40, 1600 * 1000),
+            hidden(0x30, 800 * 600),
+        );
+        // Only the windows it owns itself are weighed; the one it last activated, through the
+        // form, comes first.
+        assert_eq!(
+            entry_content([form, options], true, Some(content)),
+            Some(content.window)
+        );
+        // Under the same conditions as one it owns itself.
+        let tool = OwnedWindow {
+            tool: true,
+            ..content
+        };
+        assert_eq!(
+            entry_content([form, options], true, Some(tool)),
+            Some(options.window)
+        );
+
+        // A chain as long as MAX_OWNER_CHAIN is followed, a longer one is not.
+        let depth = MAX_OWNER_CHAIN as isize;
+        let chain = |w: WindowId| (w.0 < 0x100 + depth + 1).then_some(WindowId(w.0 + 1));
+        let top = WindowId(0x100 + depth);
+        assert!(owned_through(WindowId(0x100), top, chain));
+        assert!(!owned_through(WindowId(0xff), top, chain));
+        // A chain Windows reports in a loop ends.
+        let looped = |w: WindowId| Some(WindowId(if w.0 == 1 { 2 } else { 1 }));
+        assert!(!owned_through(WindowId(1), WindowId(3), looped));
+        assert!(owned_through(WindowId(1), WindowId(2), looped));
     }
 
     #[test]
@@ -2291,7 +2451,7 @@ mod tests {
             Some(main.window)
         );
         assert_eq!(
-            entry_content([floating, main], true, Some(floating.window)),
+            entry_content([floating, main], true, Some(floating)),
             Some(main.window)
         );
         // Nothing else: the entry is left out, and the app is listed once, as that window.
@@ -2310,31 +2470,108 @@ mod tests {
 
     #[test]
     fn the_listed_entry_of_an_owned_window() {
-        use std::collections::HashMap;
         // 0x10: empty taskbar window. 0x20: main window owned by it, with WS_EX_APPWINDOW.
         // 0x30: a dialog owned by 0x20. 0x40: a dialog owned by 0x50, a main window owned by
-        // 0x10 without WS_EX_APPWINDOW.
-        let windows: HashMap<isize, (u32, Option<isize>)> = HashMap::from([
-            (0x10, (0, None)),
-            (0x20, (WS_EX_APPWINDOW, Some(0x10))),
-            (0x30, (0, Some(0x20))),
-            (0x40, (0, Some(0x50))),
-            (0x50, (0, Some(0x10))),
-            (0x60, (0, None)),
-        ]);
-        let read = |w: WindowId| {
-            let (ex, owner) = windows[&w.0];
-            (ex, owner.map(WindowId))
+        // 0x10 without WS_EX_APPWINDOW. 0x60: a plain window.
+        let tree = [(0x20, 0x10), (0x30, 0x20), (0x40, 0x50), (0x50, 0x10)];
+        let facts = |w: isize| WindowFacts {
+            owned: tree.iter().any(|(window, _)| *window == w),
+            ..window(if w == 0x20 { WS_EX_APPWINDOW } else { 0 })
         };
-        let entry = |w| listed_entry_of(WindowId(w), read).0;
-        assert_eq!(entry(0x30), 0x20);
-        assert_eq!(entry(0x20), 0x20);
-        assert_eq!(entry(0x40), 0x10);
-        assert_eq!(entry(0x60), 0x60);
-        // A chain Windows reports in a loop ends.
-        let looped = |w: WindowId| (0, Some(WindowId(if w.0 == 1 { 2 } else { 1 })));
-        let end = listed_entry_of(WindowId(1), looped);
-        assert!(end == WindowId(1) || end == WindowId(2));
+        let entry = |w| {
+            listed_entry_of(
+                WindowId(w),
+                |at| is_switcher_window(&facts(at.0)),
+                owners(&tree),
+            )
+        };
+        assert_eq!(entry(0x30), Some(WindowId(0x20)));
+        assert_eq!(entry(0x20), Some(WindowId(0x20)));
+        assert_eq!(entry(0x40), Some(WindowId(0x10)));
+        assert_eq!(entry(0x60), Some(WindowId(0x60)));
+        // A chain Windows reports in a loop ends, with nothing listed.
+        let looped = |w: WindowId| Some(WindowId(if w.0 == 1 { 2 } else { 1 }));
+        assert_eq!(listed_entry_of(WindowId(1), |_| false, looped), None);
+    }
+
+    #[test]
+    fn the_listed_entry_is_a_window_the_switcher_lists() {
+        // Where the walk used to stop at a window the list does not have: the first window
+        // with WS_EX_APPWINDOW or no owner, whatever else the switcher rule says of it.
+        let cases: [(&str, WindowFacts); 6] = [
+            ("an unowned tool window", window(WS_EX_TOOLWINDOW)),
+            (
+                "an unowned window that cannot be activated",
+                window(WS_EX_NOACTIVATE),
+            ),
+            (
+                "a cloaked window",
+                WindowFacts {
+                    cloaked: true,
+                    ..window(0)
+                },
+            ),
+            (
+                "an untitled window",
+                WindowFacts {
+                    titled: false,
+                    ..window(0)
+                },
+            ),
+            (
+                "the shell's desktop",
+                WindowFacts {
+                    shell_desktop: true,
+                    ..window(0)
+                },
+            ),
+            (
+                "a hidden window with WS_EX_APPWINDOW",
+                WindowFacts {
+                    visible: false,
+                    ..window(WS_EX_APPWINDOW)
+                },
+            ),
+        ];
+        let dialog = WindowFacts {
+            owned: true,
+            ..window(0)
+        };
+        for (name, facts) in cases {
+            // The window itself: no entry.
+            let entry = listed_entry_of(WindowId(0x10), |_| is_switcher_window(&facts), |_| None);
+            assert_eq!(entry, None, "{name}");
+            // A dialog it owns: no entry either.
+            let entry = listed_entry_of(
+                WindowId(0x20),
+                |at| is_switcher_window(if at.0 == 0x20 { &dialog } else { &facts }),
+                owners(&[(0x20, 0x10)]),
+            );
+            assert_eq!(entry, None, "a dialog of {name}");
+        }
+        // An owned window with WS_EX_APPWINDOW that is hidden used to end the walk; the listed
+        // window that owns it is the entry.
+        let hidden = WindowFacts {
+            visible: false,
+            ..dialog
+        };
+        let hidden = WindowFacts {
+            ex_style: WS_EX_APPWINDOW,
+            ..hidden
+        };
+        let plain = window(0);
+        let entry = listed_entry_of(
+            WindowId(0x20),
+            |at| is_switcher_window(if at.0 == 0x20 { &hidden } else { &plain }),
+            owners(&[(0x20, 0x10)]),
+        );
+        assert_eq!(entry, Some(WindowId(0x10)));
+        // An entry with no area that shows nothing is not listed (`listed` says so on Windows),
+        // and with nothing listed above it there is no entry.
+        assert_eq!(
+            listed_entry_of(WindowId(0x20), |_| false, owners(&[(0x20, 0x10)])),
+            None
+        );
     }
 
     #[test]
@@ -2442,10 +2679,19 @@ mod tests {
         fn window_bounds_of_listed_windows() {
             for app in running_apps() {
                 let bounds = window_bounds(app.content);
-                println!("  {:?} {bounds:?}", app.title);
+                // The outer rectangle too, to tell a window that has no area now from one
+                // that has one but no frame DWM draws.
+                let outer = sys::desktop::window_rect(app.content);
+                println!("  {:?} {bounds:?} outer {outer:?}", app.title);
                 if let Some(bounds) = bounds.filter(|b| !b.minimized) {
-                    assert!(bounds.frame.is_valid(), "{:?}", app.title);
                     assert_eq!(bounds.client.clipped_to(&bounds.frame), bounds.client);
+                    // A listed window may have no area by now (see running_apps): it is
+                    // reported as it is, with no target and nothing in it.
+                    if !bounds.frame.is_valid() {
+                        println!("    no area now: {:?}", app.title);
+                        assert_eq!(bounds.target(), None, "{:?}", app.title);
+                        assert!(!bounds.client.is_valid(), "{:?}", app.title);
+                    }
                 }
             }
             assert_eq!(window_bounds(WindowId(0)), None);

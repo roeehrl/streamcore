@@ -7,7 +7,15 @@
 //! cargo run -p streamcore-input-windows --example placement -- --elevated
 //! cargo run -p streamcore-input-windows --example placement -- --serve-window "<title>" --seconds 120
 //! cargo run -p streamcore-input-windows --example placement -- --elevated-target "<title>" --out elevated.txt
+//! cargo run -p streamcore-input-windows --example placement -- --serve-legacy "<title>" --seconds 300 --switch-after 60
 //! ```
+//!
+//! `--serve-legacy <title> [--seconds N] [--switch-after S]` opens an imitation legacy app and
+//! keeps it responsive for N seconds (300 by default), for checking a host against it: a
+//! taskbar window titled `<title>` with no area, owning a form ("<title> form 1") that shows the
+//! app. Minimized from its taskbar button, it hides the form as such an app does. With
+//! `--switch-after S`, after S seconds it shows a second, larger form ("<title> form 2") and
+//! closes the first, as an app that changes forms. It prints each window's id.
 //!
 //! It starts a second copy of itself, which opens test windows of its own: a resizable window,
 //! shown maximized, and a fixed-size one (no sizing border). Then it restores, minimizes,
@@ -35,12 +43,14 @@
 //! The run also checks `running_apps` with windows of its own: an entry with no area that owns
 //! a shown window (as some legacy apps' taskbar windows do) is listed with that window as its
 //! content, also while it is minimized with that window hidden, and `resolve_content` finds it
-//! again once restored, the window it last activated and not a larger form it never showed;
-//! one with no area that shows nothing is not listed, with `WS_EX_APPWINDOW` or without; one
-//! whose main window asks for a taskbar button of its own is listed once, as that main window,
-//! and is the `listed_entry` of a dialog that window owns; and a floating window with a button
-//! of its own is never an entry's content. And it opens a DPI-unaware, a system-aware and a per-monitor-aware window in the
-//! second copy and fits each. At 100 % scaling no window is stretched, so all three are placed
+//! again once restored, the window it last activated and not a larger form it never showed; a
+//! minimized entry's content is the window it last activated also when a hidden form the entry
+//! owns owns that window; one with no area that shows nothing is not listed, with
+//! `WS_EX_APPWINDOW` or without; one whose main window asks for a taskbar button of its own is
+//! listed once, as that main window, and is the `listed_entry` of a dialog that window owns; an
+//! unowned tool window is not listed and has no `listed_entry`; and a floating window with a
+//! button of its own is never an entry's content. And it opens a DPI-unaware, a system-aware
+//! and a per-monitor-aware window in the second copy and fits each. At 100 % scaling no window is stretched, so all three are placed
 //! in physical pixels; only a scaled monitor exercises the conversion `set_window_rect` does
 //! for the first two. A refused placement prints its reason (`try_set_window_rect`).
 //!
@@ -93,12 +103,12 @@ mod placement {
     };
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetLastActivePopup,
-        IsHungAppWindow, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SHOW_WINDOW_CMD, SW_HIDE,
-        SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
-        ShowWindow, ShowWindowAsync, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
-        WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP,
-        WS_SYSMENU,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
+        GetLastActivePopup, IsHungAppWindow, MSG, PM_REMOVE, PeekMessageW, RegisterClassW,
+        SHOW_WINDOW_CMD, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED,
+        SW_SHOWNOACTIVATE, SW_SHOWNORMAL, ShowWindow, ShowWindowAsync, TranslateMessage,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        WS_MINIMIZEBOX, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
     };
     use windows::core::{HSTRING, PCWSTR, w};
 
@@ -319,18 +329,22 @@ mod placement {
         DpiAwareness::PerMonitorAware,
     ];
 
-    /// The windows of the checks on entries with no area, opened on the calling thread: an
-    /// entry with no area owning a main window and a smaller dialog, one with `WS_EX_APPWINDOW`
-    /// owning nothing, and one with neither. Gives the entry's and the main window's ids.
-    /// The imitation legacy app [`open_empty_entries`] opens: its empty taskbar window and the
-    /// two windows that window owns.
+    /// The windows of the checks on entries with no area that [`open_empty_entries`] opens on
+    /// the calling thread: the imitation legacy app's empty taskbar window and the two windows
+    /// that window owns; a second one's, whose last active window is owned by a hidden form it
+    /// owns; the main window and dialog of an entry whose main window has a button of its own;
+    /// and an unowned tool window.
     #[derive(Clone, Copy)]
     struct LegacyApp {
         entry: WindowId,
         main: WindowId,
         dialog: WindowId,
+        deep_entry: WindowId,
+        deep_form: WindowId,
+        deep_content: WindowId,
         shadow_main: WindowId,
         shadow_dialog: WindowId,
+        tool: WindowId,
     }
 
     fn open_empty_entries(tag: &str) -> Option<LegacyApp> {
@@ -367,6 +381,37 @@ mod placement {
             SW_HIDE,
             Some(entry),
             (1000, 700),
+        )?;
+        // A second legacy app whose last active window is owned by a hidden form of its own
+        // rather than by its taskbar window. The form is larger, and is what the entry owns
+        // itself; the content, shown and activated here, becomes the window Windows reports
+        // the entry last activated. The windows opened after it take the activation from it,
+        // so nothing in this app is active when it is minimized below. (Not minimized, the
+        // entry is not listed: it is weighed by the windows it owns itself, and its one form is
+        // hidden.)
+        let deep_entry = open_window_ex(
+            &format!("placement {tag} deep entry"),
+            Default::default(),
+            WS_POPUP,
+            SW_SHOWNORMAL,
+            None,
+            (0, 0),
+        )?;
+        let deep_form = open_window_ex(
+            &format!("placement {tag} deep form"),
+            Default::default(),
+            WS_OVERLAPPEDWINDOW,
+            SW_HIDE,
+            Some(deep_entry),
+            (900, 600),
+        )?;
+        let deep_content = open_window_ex(
+            &format!("placement {tag} deep content"),
+            Default::default(),
+            WS_OVERLAPPEDWINDOW,
+            SW_SHOWNORMAL,
+            Some(deep_form),
+            (560, 380),
         )?;
         // An empty taskbar window whose main window asks for a button of its own: the main
         // window is listed, and the empty one not a second time.
@@ -421,6 +466,15 @@ mod placement {
             Some(floating),
             (600, 400),
         )?;
+        // An unowned tool window: not listed, and no entry of the list is its own.
+        let tool = open_window_ex(
+            &format!("placement {tag} tool"),
+            WS_EX_TOOLWINDOW,
+            WS_OVERLAPPEDWINDOW,
+            SW_SHOWNOACTIVATE,
+            None,
+            (300, 200),
+        )?;
         let _ = open_window_ex(
             &format!("placement {tag} empty app"),
             WS_EX_APPWINDOW,
@@ -441,8 +495,12 @@ mod placement {
             entry: window_id(entry)?,
             main: window_id(main)?,
             dialog: window_id(dialog)?,
+            deep_entry: window_id(deep_entry)?,
+            deep_form: window_id(deep_form)?,
+            deep_content: window_id(deep_content)?,
             shadow_main: window_id(shadow_main)?,
             shadow_dialog: window_id(shadow_dialog)?,
+            tool: window_id(tool)?,
         })
     }
 
@@ -477,8 +535,12 @@ mod placement {
             entry,
             main,
             dialog,
+            deep_entry,
+            deep_form,
+            deep_content,
             shadow_main,
             shadow_dialog,
+            tool,
         } = legacy;
         let title = |name: &str| format!("placement {tag} {name}");
         // Waits for the listed ones; the others are then checked against the same list.
@@ -536,16 +598,28 @@ mod placement {
                 (app, palette) => Err(format!("entry {app:?}, palette {palette:?}")),
             },
         );
-        out.check("a dialog's listed entry is the first owner with a button", {
+        out.check("a dialog's listed entry is the first owner that is listed", {
             let of_dialog = desktop::listed_entry(shadow_dialog);
             let of_legacy = desktop::listed_entry(dialog);
-            ensure(of_dialog == shadow_main && of_legacy == entry, || {
-                format!(
-                    "shadow dialog -> {of_dialog:?} (expected {shadow_main:?}), entry dialog -> \
-                     {of_legacy:?} (expected {entry:?})"
-                )
-            })
+            ensure(
+                of_dialog == Some(shadow_main) && of_legacy == Some(entry),
+                || {
+                    format!(
+                        "shadow dialog -> {of_dialog:?} (expected {shadow_main:?}), entry dialog \
+                         -> {of_legacy:?} (expected {entry:?})"
+                    )
+                },
+            )
         });
+        out.check(
+            "an unowned tool window is not listed and has no listed entry",
+            {
+                let of_tool = desktop::listed_entry(tool);
+                ensure(listed("tool").is_none() && of_tool.is_none(), || {
+                    format!("listed {:?}, listed_entry {of_tool:?}", listed("tool"))
+                })
+            },
+        );
         // Minimized as a legacy app minimizes: its taskbar window iconic, its forms hidden
         // (Windows hides the windows a minimized window owns; they are hidden here too). The
         // larger options form was never shown: the window last active is the content.
@@ -599,6 +673,52 @@ mod placement {
                 })
             })
         });
+        check_deep_entry(out, deep_entry, deep_form, deep_content);
+    }
+
+    /// The second legacy app: minimized, its content is the window it last activated, which a
+    /// hidden form it owns owns, and not that larger form.
+    fn check_deep_entry(out: &Out, entry: WindowId, form: WindowId, content: WindowId) {
+        let name = "a minimized entry with no area resolves to the window it last activated \
+                    through a hidden form";
+        // SAFETY: a query on a window handle.
+        let last = window_id(unsafe { GetLastActivePopup(hwnd(entry)) });
+        if last != Some(content) {
+            out.line(&format!(
+                "SKIP {name}: Windows reports {last:?} as last active, not {content:?}"
+            ));
+            return;
+        }
+        // Hidden first, so that minimizing the entry moves no activation in its windows.
+        show_async(content, SW_HIDE);
+        show_async(entry, SW_MINIMIZE);
+        out.check(
+            name,
+            ensure(
+                wait_until(|| {
+                    desktop::running_apps()
+                        .iter()
+                        .any(|app| app.window == entry && app.minimized)
+                }),
+                || "not listed as minimized".into(),
+            )
+            .and_then(|()| {
+                let apps = desktop::running_apps();
+                let app = apps.iter().find(|app| app.window == entry);
+                // SAFETY: a query on a window handle.
+                let last = window_id(unsafe { GetLastActivePopup(hwnd(entry)) });
+                out.info(&format!(
+                    "deep minimized: {app:?}, last active popup {last:?}, form {form:?}"
+                ));
+                ensure(app.is_some_and(|app| app.content == content), || {
+                    format!("{app:?}, expected content {content:?}")
+                })?;
+                let resolved = desktop::resolve_content(entry);
+                ensure(resolved == Some(content), || {
+                    format!("resolve_content {resolved:?}")
+                })
+            }),
+        );
     }
 
     fn check_aware(out: &Out, tag: &str) {
@@ -884,6 +1004,61 @@ mod placement {
         }
     }
 
+    /// `--serve-legacy`: an imitation legacy app, responsive for `seconds`, that changes forms
+    /// after `switch` seconds when given.
+    fn serve_legacy(title: &str, seconds: u64, switch: Option<u64>) -> i32 {
+        register_class();
+        let id = |window: HWND| window.0 as usize;
+        let Some(entry) = open_window_ex(
+            title,
+            Default::default(),
+            WS_POPUP,
+            SW_SHOWNORMAL,
+            None,
+            (0, 0),
+        ) else {
+            println!("could not open {title:?}");
+            return 1;
+        };
+        let Some(first) = open_window_ex(
+            &format!("{title} form 1"),
+            Default::default(),
+            WS_OVERLAPPEDWINDOW,
+            SW_SHOWNORMAL,
+            Some(entry),
+            (800, 560),
+        ) else {
+            println!("could not open its form");
+            return 1;
+        };
+        println!(
+            "serving {title:?} for {seconds} s: taskbar window {:#x} (no area), form 1 {:#x}",
+            id(entry),
+            id(first)
+        );
+        let Some(after) = switch.filter(|after| *after < seconds) else {
+            pump_for(Duration::from_secs(seconds));
+            return 0;
+        };
+        pump_for(Duration::from_secs(after));
+        let Some(second) = open_window_ex(
+            &format!("{title} form 2"),
+            Default::default(),
+            WS_OVERLAPPEDWINDOW,
+            SW_SHOWNORMAL,
+            Some(entry),
+            (1000, 680),
+        ) else {
+            println!("could not open form 2");
+            return 1;
+        };
+        // SAFETY: `first` is a live window of this thread.
+        let _ = unsafe { DestroyWindow(first) };
+        println!("form 2 {:#x} shown, form 1 closed", id(second));
+        pump_for(Duration::from_secs(seconds - after));
+        0
+    }
+
     /// `--elevated-target`: checks that another process's elevated window is refused.
     fn elevated_target(out: &Out, title: &str) {
         let elevated = is_elevated();
@@ -1001,6 +1176,13 @@ mod placement {
                 .unwrap_or(60);
             child(tag, seconds, hung);
             return 0;
+        }
+        if let Some(title) = value("--serve-legacy") {
+            let seconds = value("--seconds")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(300);
+            let switch = value("--switch-after").and_then(|s| s.parse().ok());
+            return serve_legacy(title, seconds, switch);
         }
         if let Some(title) = value("--serve-window") {
             let seconds = value("--seconds")
