@@ -220,6 +220,9 @@ pub struct BenchReport {
     pub pool_buffers: u8,
     pub min_update_interval_set: bool,
     pub timer: TimerReport,
+    /// The capture method the stream used last, and what it passed over (`--capture`).
+    #[serde(default)]
+    pub capture: Option<crate::capture_fallback::CaptureInEffect>,
     pub encoder: EncoderSetup,
     /// `min_inputs_before_output` the probe found, and what the bench saw in the stream.
     pub min_inputs_before_output_probe: Option<u64>,

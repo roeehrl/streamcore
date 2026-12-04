@@ -22,14 +22,16 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_FLAG, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FENCE_FLAG_NONE, D3D11_MAP_FLAG_DO_NOT_WAIT,
-    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice,
-    ID3D11Device, ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence,
-    ID3D11Multithread, ID3D11Texture2D,
+    D3D11_BIND_FLAG, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    D3D11_FENCE_FLAG_NONE, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11Device5, ID3D11DeviceContext,
+    ID3D11DeviceContext4, ID3D11Fence, ID3D11Multithread, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
     DXGI_ERROR_WAS_STILL_DRAWING, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory4,
@@ -124,6 +126,13 @@ fn monitor_rect(hmonitor: HMONITOR) -> Option<[i32; 4]> {
     let ok = unsafe { GetMonitorInfoW(hmonitor, &mut info) };
     let r = info.rcMonitor;
     ok.as_bool().then_some([r.left, r.top, r.right, r.bottom])
+}
+
+/// The rectangle of the monitor `hmonitor` (an `OutputDesc::hmonitor`) now, as
+/// `[left, top, right, bottom]` in physical desktop pixels; `None` for a monitor that is gone.
+pub fn monitor_rect_now(hmonitor: usize) -> Option<[i32; 4]> {
+    let _physical = PhysicalPixels::new();
+    monitor_rect(HMONITOR(hmonitor as *mut c_void))
 }
 
 fn monitor_dpi(hmonitor: HMONITOR) -> Option<u32> {
@@ -407,6 +416,241 @@ impl Gpu {
     pub fn flush(&self) {
         // SAFETY: valid immediate context.
         unsafe { self.context.Flush() };
+    }
+
+    /// A BGRA texture a capture thread writes frames into: the video processor reads it as
+    /// input, and a copy or an upload writes it.
+    pub fn create_bgra(&self, width: u32, height: u32) -> Result<ID3D11Texture2D> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex = None;
+        // SAFETY: valid device, descriptor and out pointer.
+        unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut tex))? };
+        tex.ok_or_else(Error::empty)
+    }
+
+    /// Records a copy of `src` into `dst`. Both must be on this device with the same size and
+    /// format (`texture_size` and `texture_format` say).
+    pub fn copy(&self, dst: &ID3D11Texture2D, src: &ID3D11Texture2D) -> Result<()> {
+        let (d, s) = (texture_desc(dst), texture_desc(src));
+        if (d.Width, d.Height, d.Format) != (s.Width, s.Height, s.Format) {
+            return Err(Error::new(
+                E_INVALIDARG,
+                "copy between textures that differ",
+            ));
+        }
+        // SAFETY: both textures are on this device with the same size and format, checked
+        // above, which is what CopyResource requires.
+        unsafe { self.context.CopyResource(dst, src) };
+        Ok(())
+    }
+
+    /// Records a write of `pixels` (BGRA rows `pitch` bytes apart) into `area` of `dst`, a BGRA
+    /// texture of this device with no CPU access.
+    pub fn upload(
+        &self,
+        dst: &ID3D11Texture2D,
+        area: (u32, u32, u32, u32),
+        pixels: &[u8],
+        pitch: usize,
+    ) -> Result<()> {
+        let (x, y, w, h) = area;
+        let size = texture_size(dst);
+        let fits = w > 0
+            && h > 0
+            && x.checked_add(w).is_some_and(|r| r <= size.0)
+            && y.checked_add(h).is_some_and(|b| b <= size.1)
+            && pitch >= (w as usize) * 4
+            && pixels.len() >= pitch * (h as usize - 1) + (w as usize) * 4;
+        if !fits || texture_desc(dst).Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+            return Err(Error::new(
+                E_INVALIDARG,
+                "the pixels do not fit the texture",
+            ));
+        }
+        let area = D3D11_BOX {
+            left: x,
+            top: y,
+            front: 0,
+            right: x + w,
+            bottom: y + h,
+            back: 1,
+        };
+        let pitch = u32::try_from(pitch).map_err(|_| Error::from(E_INVALIDARG))?;
+        // SAFETY: the box is inside `dst` and `pixels` covers `h` rows of `w` BGRA pixels
+        // `pitch` bytes apart (both checked above); the call copies them before it returns.
+        unsafe {
+            self.context.UpdateSubresource(
+                dst,
+                0,
+                Some(&area),
+                pixels.as_ptr().cast::<c_void>(),
+                pitch,
+                0,
+            )
+        };
+        Ok(())
+    }
+}
+
+fn texture_desc(tex: &ID3D11Texture2D) -> D3D11_TEXTURE2D_DESC {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: valid texture; `desc` is a valid out pointer.
+    unsafe { tex.GetDesc(&mut desc) };
+    desc
+}
+
+/// How long a region read waits for the GPU before it maps anyway.
+const REGION_COPY_WAIT: Duration = Duration::from_millis(250);
+
+/// Reads small BGRA regions of a texture back to the CPU (the part of a frame under the
+/// pointer), through one staging texture that grows to the largest region asked for. The read
+/// waits on a fence rather than inside `Map`, so the device lock is not held meanwhile.
+pub struct RegionReadback {
+    staging: Option<(ID3D11Texture2D, (u32, u32))>,
+    fence: Option<Fence>,
+    next_value: u64,
+    event: Option<Event>,
+}
+
+impl RegionReadback {
+    pub fn new(gpu: &Gpu) -> Self {
+        Self {
+            staging: None,
+            fence: Fence::new(gpu).ok(),
+            next_value: 1,
+            event: Event::new().ok(),
+        }
+    }
+
+    fn staging(&mut self, gpu: &Gpu, w: u32, h: u32) -> Result<ID3D11Texture2D> {
+        if let Some((tex, size)) = &self.staging
+            && size.0 >= w
+            && size.1 >= h
+        {
+            return Ok(tex.clone());
+        }
+        let size = (
+            self.staging.as_ref().map_or(w, |(_, s)| s.0.max(w)),
+            self.staging.as_ref().map_or(h, |(_, s)| s.1.max(h)),
+        );
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.0,
+            Height: size.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut tex = None;
+        // SAFETY: valid device, descriptor and out pointer.
+        unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut tex))? };
+        let tex = tex.ok_or_else(Error::empty)?;
+        self.staging = Some((tex.clone(), size));
+        Ok(tex)
+    }
+
+    /// The pixels of `area` of `src` (a BGRA texture of this device), as rows of `w * 4`
+    /// bytes with no padding. Waits for the GPU to reach the copy (at most 250 ms on the fence,
+    /// then inside `Map`): call it on a capture thread, never on a stream executor.
+    pub fn read(
+        &mut self,
+        gpu: &Gpu,
+        src: &ID3D11Texture2D,
+        area: (u32, u32, u32, u32),
+    ) -> Result<Vec<u8>> {
+        let (x, y, w, h) = area;
+        let size = texture_size(src);
+        let inside = w > 0
+            && h > 0
+            && x.checked_add(w).is_some_and(|r| r <= size.0)
+            && y.checked_add(h).is_some_and(|b| b <= size.1);
+        if !inside || texture_desc(src).Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+            return Err(Error::new(E_INVALIDARG, "the region is not in the texture"));
+        }
+        let staging = self.staging(gpu, w, h)?;
+        let src_box = D3D11_BOX {
+            left: x,
+            top: y,
+            front: 0,
+            right: x + w,
+            bottom: y + h,
+            back: 1,
+        };
+        // SAFETY: both textures are BGRA on this device; the box is inside `src` (checked
+        // above) and the staging texture is at least `w` x `h`.
+        unsafe {
+            gpu.context
+                .CopySubresourceRegion(&staging, 0, 0, 0, 0, src, 0, Some(&src_box))
+        };
+        let value = self.next_value;
+        self.next_value += 1;
+        let signalled = self.fence.as_ref().is_some_and(|f| f.signal(value).is_ok());
+        gpu.flush();
+        if let (true, Some(fence), Some(event)) = (signalled, &self.fence, &self.event)
+            && fence.completed() < value
+            && fence.notify(value, event).is_ok()
+        {
+            let deadline = Instant::now() + REGION_COPY_WAIT;
+            while fence.completed() < value {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() || !wait_handle(event.raw(), left) {
+                    break;
+                }
+            }
+        }
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: valid staging texture with CPU read access; `mapped` is a valid out pointer.
+        unsafe {
+            gpu.context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?
+        };
+        let pitch = mapped.RowPitch as usize;
+        let row = (w as usize) * 4;
+        let mut out = vec![0u8; row * h as usize];
+        if !mapped.pData.is_null() && pitch >= row {
+            // SAFETY: Map succeeded, so pData points at the staging texture's rows, `RowPitch`
+            // bytes apart, at least `h` of them with at least `w` BGRA pixels each (the texture
+            // is at least `w` x `h`). The slice is used only before Unmap.
+            let mapped_rows = unsafe {
+                std::slice::from_raw_parts(
+                    mapped.pData.cast::<u8>(),
+                    pitch * (h as usize - 1) + row,
+                )
+            };
+            for (to, from) in out.chunks_exact_mut(row).zip(mapped_rows.chunks(pitch)) {
+                to.copy_from_slice(&from[..row]);
+            }
+        }
+        // SAFETY: balances the successful Map.
+        unsafe { gpu.context.Unmap(&staging, 0) };
+        if mapped.pData.is_null() || pitch < row {
+            return Err(Error::new(
+                E_FAIL,
+                "the mapped region has an unexpected layout",
+            ));
+        }
+        Ok(out)
     }
 }
 

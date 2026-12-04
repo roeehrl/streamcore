@@ -10,6 +10,8 @@
 //! its frame bounds beside the capture item's size, every layout the capture reported when the
 //! window changed size, how many frames were delivered while a size settled or dropped while
 //! the window was minimized, and a closed window ends the run with `source gone: Closed`.
+//! `--capture` and `--fail-wgc` choose a display's capture method or make WGC fail, and the
+//! report says which method the stream used (`capture ...`).
 
 use super::capture::{SDR_DESKTOP, WgcCapture};
 use super::convert::{Strip, VpConverter};
@@ -183,6 +185,8 @@ pub fn run(
         Some(recorder.clone()),
         options.timer_period,
     )?;
+    capture.set_capture_choice(options.capture);
+    capture.inject_wgc_failure(options.fail_wgc);
     let converter = VpConverter::new(
         gpu.clone(),
         surfaces.clone(),
@@ -382,6 +386,11 @@ pub fn run(
     if !factory.wait_sessions(Duration::from_secs(10)) {
         errors.push("encoder sessions still shutting down 10 s after close".into());
     }
+    // A capture thread ends within its acquire slice of the stop; its last frame is released
+    // by then.
+    if !capture.wait_threads(Duration::from_secs(2)) {
+        errors.push("capture thread still running 2 s after close".into());
+    }
     let leaked = surfaces.len();
     if leaked > 0 {
         errors.push(format!("{leaked} surfaces still leased after close"));
@@ -535,6 +544,7 @@ pub fn run(
         pool_buffers: buffers,
         min_update_interval_set: min_interval_ns > 0,
         timer,
+        capture: capture.last_in_effect(),
         encoder: session.setup.clone().unwrap_or_default(),
         min_inputs_before_output_probe: min_inputs,
         inputs_before_first_output: session.inputs_before_first_output,
@@ -641,6 +651,9 @@ pub fn print(r: &BenchReport) {
         r.inputs_before_first_output,
         r.max_frames_in_encoder
     );
+    if let Some(c) = &r.capture {
+        println!("capture {}", c.describe());
+    }
     let e = &r.encoder;
     println!(
         "encoder {} ({}), low latency confirmed {}, D3D11-aware {}",
