@@ -1,7 +1,8 @@
 //! Keyboard layouts. Windows keeps a layout per thread, so the one that matters is the layout of
 //! the thread that owns the focused window, not the injection thread's own.
 
-use crate::keys::{VK_CAPITAL, VK_SHIFT};
+use crate::key_labels::layout_file_name;
+use crate::keys::{VK_CAPITAL, VK_CONTROL, VK_MENU, VK_SHIFT};
 use crate::layout::{KeyLayout, LayoutHandle, layout_handle};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::Globalization::LCIDToLocaleName;
@@ -11,8 +12,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetKeyboardLayout, HKL, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW,
-    ToUnicodeEx, VkKeyScanExW,
+    GetKeyState, GetKeyboardLayout, HKL, MAPVK_VK_TO_CHAR, MAPVK_VK_TO_VSC_EX, MAPVK_VSC_TO_VK_EX,
+    MapVirtualKeyExW, ToUnicodeEx, VkKeyScanExW,
 };
 use windows::Win32::UI::Shell::SHLoadIndirectString;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -93,6 +94,16 @@ fn registered_layouts() -> Vec<String> {
     // SAFETY: `key` was opened above and is closed exactly once.
     let _ = unsafe { RegCloseKey(key) };
     names
+}
+
+/// The registered layout whose Layout Id is `layout_id` ("0001").
+fn variant_klid(layout_id: &str) -> Option<String> {
+    registered_layouts()
+        .into_iter()
+        .find(|klid| {
+            layout_value(klid, "Layout Id").is_some_and(|id| id.eq_ignore_ascii_case(layout_id))
+        })
+        .map(|klid| klid.to_uppercase())
 }
 
 /// The layout's name as Windows shows it (in the Windows display language), else its
@@ -230,6 +241,12 @@ impl Win32Layout {
         self.0.0 as usize
     }
 
+    /// The layout a handle value names (as [`handle`](Self::handle) gives it). A value that names
+    /// no loaded layout only makes the lookups find nothing.
+    pub fn from_handle(handle: usize) -> Self {
+        Self(HKL(handle as *mut std::ffi::c_void))
+    }
+
     /// The layout's identifier (its KLID, "0000040C"). A variant layout's is found by its
     /// Layout Id in the registry; without an entry there, its language's default layout stands
     /// in.
@@ -239,14 +256,31 @@ impl Win32Layout {
             LayoutHandle::Variant {
                 layout_id,
                 fallback,
-            } => registered_layouts()
-                .into_iter()
-                .find(|klid| {
-                    layout_value(klid, "Layout Id")
-                        .is_some_and(|id| id.eq_ignore_ascii_case(&layout_id))
-                })
-                .map_or(fallback, |klid| klid.to_uppercase()),
+            } => variant_klid(&layout_id).unwrap_or(fallback),
         }
+    }
+
+    /// The layout's identifier only when it is known for certain: `None` for a variant without
+    /// a registry entry, rather than its language's default.
+    fn exact_klid(&self) -> Option<String> {
+        match layout_handle(self.handle() as u32) {
+            LayoutHandle::Id(klid) => Some(klid),
+            LayoutHandle::Variant { layout_id, .. } => variant_klid(&layout_id),
+        }
+    }
+
+    /// The layout's file ("KBDGR.DLL"), as its registry entry names it, when that is a plain
+    /// file name (see [`layout_file_name`]).
+    pub fn layout_file(&self) -> Option<String> {
+        let value = layout_value(&self.exact_klid()?, "Layout File")?;
+        layout_file_name(&value).map(str::to_owned)
+    }
+
+    /// `MapVirtualKeyExW(MAPVK_VK_TO_CHAR)` on this layout: the character a key types without
+    /// modifiers (a letter in upper case), 0 for none, the top bit set for a dead key.
+    pub fn vk_to_char(&self, vk: u16) -> u32 {
+        // SAFETY: a pure lookup in the layout.
+        unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_CHAR, Some(self.0)) }
     }
 
     /// The tag of the layout's input language ("fr-FR"): the language half of the handle, named
@@ -301,6 +335,35 @@ impl KeyLayout for Win32Layout {
         // Negative: a dead key, and the buffer holds its accent as a character of its own.
         let accent = char::from_u32(u32::from(buffer[0])).filter(|c| *c != '\0')?;
         (written < 0).then(|| accent.to_string())
+    }
+
+    fn alt_gr(&self, vk: u16, scan: u16, shift: bool) -> Option<String> {
+        // AltGr is Ctrl and Alt to a layout; the left Ctrl with the right Alt is what the key
+        // itself sends.
+        const VK_LSHIFT: usize = 0xA0;
+        const VK_LCONTROL: usize = 0xA2;
+        const VK_RMENU: usize = 0xA5;
+        let mut state = [0u8; 256];
+        for vk in [
+            usize::from(VK_CONTROL),
+            usize::from(VK_MENU),
+            VK_LCONTROL,
+            VK_RMENU,
+        ] {
+            state[vk] = 0x80;
+        }
+        if shift {
+            state[usize::from(VK_SHIFT)] = 0x80;
+            state[VK_LSHIFT] = 0x80;
+        }
+        let (written, buffer) = self.to_unicode(vk, scan, &state);
+        if written < 0 {
+            // A dead key: the buffer holds its accent as a character of its own.
+            let accent = char::from_u32(u32::from(buffer[0])).filter(|c| *c != '\0')?;
+            return Some(accent.to_string());
+        }
+        let length = usize::try_from(written).ok().filter(|n| *n > 0)?;
+        String::from_utf16(buffer.get(..length)?).ok()
     }
 
     /// The layout's name as Windows shows it, or its identifier ("0000040C") when the registry

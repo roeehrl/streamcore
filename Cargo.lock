@@ -1256,6 +1256,7 @@ name = "streamcore-input-windows"
 version = "0.1.0"
 dependencies = [
  "streamcore-input",
+ "tokio",
  "windows",
 ]
 

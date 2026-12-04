@@ -542,13 +542,14 @@ recovery ladder; `OutOfResources` drops the frame and retries when a surface is 
 fixed timer; `Timeout` enters an `*Unknown` phase with the capture retained.
 
 Wire codes are ported unchanged from the reference host into a `protocol/` file next to
-`BINARY.md` in P1; the only new one in v1 is `session.stale` (8.7). Commands: `stream.config`,
+`BINARY.md` in P1; the new ones in v1 are `stream.device` (a lost device, reported in place of the
+stage that failed) and `session.stale` (8.7). Commands: `stream.config`,
 `stream.limit`, `stream.busy`, `stream.cancelled`, `stream.timeout`, `stream.command`,
 `stream.missing`. Mode: `stream.viewOnly`, `stream.viewOnlyUnavailable`, `stream.ownWindow`.
 Sources: `stream.target`, `stream.dimensions`, `stream.content`, `stream.viewport`, `stream.fit`,
 `stream.scale`, `stream.restore`. Capture and encode: `stream.start`, `stream.stop`,
 `stream.update`, `stream.capture`, `stream.output`, `stream.encoder`, `stream.encode`,
-`stream.sequence`, `stream.transport`. Canvas: `stream.firstFrame`, `stream.memberUnavailable`,
+`stream.sequence`, `stream.transport`, `stream.device`. Canvas: `stream.firstFrame`, `stream.memberUnavailable`,
 `stream.layoutChanged`.
 Permissions: `permission.*` ([input model](INPUT-MODEL.md)).
 

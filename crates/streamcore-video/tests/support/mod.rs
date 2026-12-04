@@ -760,6 +760,8 @@ pub struct FakeFactory {
     pub creates: AtomicUsize,
     /// Codecs whose creation fails as Unsupported.
     pub unsupported: Mutex<Vec<Codec>>,
+    /// The next `create` fails with this error.
+    pub create_error: Mutex<Option<MediaError>>,
     pub sync_output: AtomicBool,
     pub invalidate_mode: Mutex<InvalidateMode>,
     /// `create` blocks this long (a slow MFT activation).
@@ -779,6 +781,7 @@ impl FakeFactory {
             encoders: Mutex::new(Vec::new()),
             creates: AtomicUsize::new(0),
             unsupported: Mutex::new(Vec::new()),
+            create_error: Mutex::new(None),
             sync_output: AtomicBool::new(false),
             invalidate_mode: Mutex::new(InvalidateMode::Quick),
             create_delay: Mutex::new(Duration::ZERO),
@@ -820,6 +823,9 @@ impl EncoderFactory for FakeFactory {
         self.creates.fetch_add(1, Ordering::SeqCst);
         if lock(&self.unsupported).contains(&spec.codec) {
             return Err(MediaError::Unsupported);
+        }
+        if let Some(error) = lock(&self.create_error).take() {
+            return Err(error);
         }
         let mut encoders = lock(&self.encoders);
         let ltr = spec.ltr;

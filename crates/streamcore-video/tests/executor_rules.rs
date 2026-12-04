@@ -246,6 +246,21 @@ fn a_busy_or_failed_submit_consumes_no_sequence_and_leaves_no_gap() {
 }
 
 #[test]
+fn a_lost_device_that_survives_the_rebuild_fails_the_stream_as_a_lost_device() {
+    let s = Manual::new();
+    s.start_running();
+    let encoder = s.encoder();
+    // The device goes under a submit, and the encoder the rebuild creates cannot have it either.
+    *lock(&encoder.fail_next) = Some(MediaError::DeviceLost);
+    *lock(&s.factory.create_error) = Some(MediaError::DeviceLost);
+    s.frame(1_000);
+    s.pump();
+    assert_eq!(s.observer.failures(), vec![codes::DEVICE.to_string()]);
+    s.close();
+    s.assert_clean();
+}
+
+#[test]
 fn a_stuck_invalidate_returns_within_its_bound_and_close_completes() {
     let fakes = Fakes::new();
     *lock(&fakes.factory.invalidate_mode) = InvalidateMode::Stuck;

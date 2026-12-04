@@ -45,11 +45,11 @@ pub const VK_MASK: u16 = 0xE8;
 /// An Alt tap that does not open a menu bar: Alt down, the mask key down and up, Alt up, as
 /// (virtual key, is key-up).
 ///
-/// A host that brings a window to the foreground sends an Alt tap first, because Windows refuses
-/// `SetForegroundWindow` from a background process unless it has just seen input. A lone Alt
-/// press is also what opens the menu bar of the app it reaches, so the next letter typed picked a
-/// menu; the mask key in between prevents that. The injector uses the same mask after an
-/// Alt+wheel zoom.
+/// [`Injector::bring_forward`](crate::Injector::bring_forward) sends it before it brings a window
+/// to the foreground, because Windows refuses `SetForegroundWindow` from a background process
+/// unless it has just seen input. A lone Alt press is also what opens the menu bar of the app it
+/// reaches, so the next letter typed picked a menu; the mask key in between prevents that. The
+/// injector uses the same mask after an Alt+wheel zoom.
 pub const MASKED_ALT_TAP: [(u16, bool); 4] = [
     (VK_MENU, false),
     (VK_MASK, false),

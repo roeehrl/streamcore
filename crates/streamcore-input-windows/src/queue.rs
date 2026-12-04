@@ -8,12 +8,17 @@
 //! move is dropped. Anything else that does not fit overflows, which the injector answers by
 //! revoking the lease, discarding what is queued and releasing everything held. A key-up or a
 //! button-up is therefore never lost on its own: it is either queued or made moot by the release.
+//!
+//! A request to bring a window forward waits in the same queue, so it runs in order with the
+//! input around it, and counts against the same limit; when it does not fit it is dropped, as a
+//! pointer move is.
 
 use std::collections::VecDeque;
 
 use streamcore_input::{GesturePhase, PencilPhase};
 
 use crate::event::{InputEvent, text_units};
+use crate::foreground::ForwardRequest;
 
 /// Most events pending at a time.
 pub const MAX_PENDING_OPERATIONS: usize = 128;
@@ -35,9 +40,16 @@ pub(crate) enum Admission {
     Overflow,
 }
 
+/// One entry of the inbox.
+#[derive(Debug)]
+pub(crate) enum Work {
+    Event(InputEvent),
+    BringForward(ForwardRequest),
+}
+
 #[derive(Default)]
 pub(crate) struct Inbox {
-    events: VecDeque<InputEvent>,
+    events: VecDeque<Work>,
     text_units: usize,
 }
 
@@ -55,7 +67,7 @@ impl Inbox {
         }
         let pending = self.events.len().saturating_add(busy.0);
         if pending >= MERGE_FROM
-            && let Some(last) = self.events.back_mut()
+            && let Some(Work::Event(last)) = self.events.back_mut()
             && merge(last, &event)
         {
             return Admission::Merged;
@@ -68,17 +80,35 @@ impl Inbox {
             };
         }
         self.text_units += units;
-        self.events.push_back(event);
+        self.events.push_back(Work::Event(event));
         Admission::Queued
     }
 
-    /// The next event for the injection thread.
-    pub(crate) fn take(&mut self) -> Option<InputEvent> {
-        let event = self.events.pop_front()?;
-        if let InputEvent::Text(message) = &event {
+    /// Admits a request to bring a window forward: queued, or dropped when the queue is full.
+    pub(crate) fn admit_forward(
+        &mut self,
+        request: ForwardRequest,
+        busy: (usize, usize),
+    ) -> Admission {
+        if self.events.len().saturating_add(busy.0) >= MAX_PENDING_OPERATIONS {
+            return Admission::Dropped;
+        }
+        self.events.push_back(Work::BringForward(request));
+        Admission::Queued
+    }
+
+    /// The next entry for the injection thread.
+    pub(crate) fn take(&mut self) -> Option<Work> {
+        let work = self.events.pop_front()?;
+        if let Work::Event(InputEvent::Text(message)) = &work {
             self.text_units = self.text_units.saturating_sub(text_units(message));
         }
-        Some(event)
+        Some(work)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.events.is_empty()
     }
 
     /// Discards everything queued.
@@ -149,6 +179,16 @@ mod tests {
         KeyPacket, PanDelivery, PencilSample, PointerKind, StrokeButton, TextMessage,
     };
 
+    impl Inbox {
+        /// The next entry, which must be an event.
+        fn take_event(&mut self) -> Option<InputEvent> {
+            match self.take()? {
+                Work::Event(event) => Some(event),
+                Work::BringForward(request) => panic!("not an event: {request:?}"),
+            }
+        }
+    }
+
     const TARGET: TargetRect = TargetRect {
         x: 0,
         y: 0,
@@ -211,10 +251,10 @@ mod tests {
             );
         }
         // Below half full nothing is merged: a stroke keeps every sample.
-        assert_eq!(inbox.take(), Some(pen(PencilPhase::Moved, 0.1)));
-        assert_eq!(inbox.take(), Some(pen(PencilPhase::Moved, 0.2)));
-        assert_eq!(inbox.take(), Some(pen(PencilPhase::Moved, 0.3)));
-        assert_eq!(inbox.take(), None);
+        assert_eq!(inbox.take_event(), Some(pen(PencilPhase::Moved, 0.1)));
+        assert_eq!(inbox.take_event(), Some(pen(PencilPhase::Moved, 0.2)));
+        assert_eq!(inbox.take_event(), Some(pen(PencilPhase::Moved, 0.3)));
+        assert_eq!(inbox.take_event(), None);
     }
 
     #[test]
@@ -244,7 +284,7 @@ mod tests {
             inbox.admit(pen(PencilPhase::Up, 0.5), IDLE),
             Admission::Queued
         );
-        let queued: Vec<_> = std::iter::from_fn(|| inbox.take())
+        let queued: Vec<_> = std::iter::from_fn(|| inbox.take_event())
             .skip(MERGE_FROM - 1)
             .collect();
         assert_eq!(
@@ -264,7 +304,7 @@ mod tests {
         let mut inbox = Inbox::default();
         inbox.admit(scroll(0.25), busy);
         assert_eq!(inbox.admit(scroll(0.5), busy), Admission::Merged);
-        assert_eq!(inbox.take(), Some(scroll(0.75)));
+        assert_eq!(inbox.take_event(), Some(scroll(0.75)));
 
         let pan = |dx| {
             InputEvent::PanDrag(PanDragEvent {
@@ -278,7 +318,7 @@ mod tests {
         };
         inbox.admit(pan(1.0), busy);
         assert_eq!(inbox.admit(pan(2.0), busy), Admission::Merged);
-        assert_eq!(inbox.take(), Some(pan(3.0)));
+        assert_eq!(inbox.take_event(), Some(pan(3.0)));
 
         let touch = |phase, x| {
             InputEvent::Touch(TouchEvent {
@@ -300,9 +340,9 @@ mod tests {
             inbox.admit(touch(GesturePhase::Ended, 0.4), busy),
             Admission::Queued
         );
-        assert_eq!(inbox.take(), Some(touch(GesturePhase::Began, 0.1)));
-        assert_eq!(inbox.take(), Some(touch(GesturePhase::Changed, 0.3)));
-        assert_eq!(inbox.take(), Some(touch(GesturePhase::Ended, 0.4)));
+        assert_eq!(inbox.take_event(), Some(touch(GesturePhase::Began, 0.1)));
+        assert_eq!(inbox.take_event(), Some(touch(GesturePhase::Changed, 0.3)));
+        assert_eq!(inbox.take_event(), Some(touch(GesturePhase::Ended, 0.4)));
     }
 
     #[test]
@@ -340,7 +380,7 @@ mod tests {
         );
         assert_eq!(inbox.admit(text(1, 0), IDLE), Admission::Overflow);
         // One taken makes room for one.
-        inbox.take();
+        inbox.take_event();
         assert_eq!(inbox.admit(key(false), IDLE), Admission::Queued);
     }
 
@@ -369,7 +409,7 @@ mod tests {
         );
         assert_eq!(inbox.admit(text(1, 0), IDLE), Admission::Overflow);
         // Taken, but still being typed: it goes on counting through `busy`.
-        inbox.take();
+        inbox.take_event();
         assert_eq!(
             inbox.admit(text(1, 0), (1, MAX_PENDING_TEXT_UNITS)),
             Admission::Overflow
@@ -402,10 +442,65 @@ mod tests {
         let mut inbox = Inbox::default();
         inbox.admit(text(MAX_PENDING_TEXT_UNITS, 0), IDLE);
         inbox.clear();
-        assert_eq!(inbox.take(), None);
+        assert_eq!(inbox.take_event(), None);
         assert_eq!(
             inbox.admit(text(MAX_PENDING_TEXT_UNITS, 0), IDLE),
             Admission::Queued
+        );
+    }
+
+    fn forward() -> (ForwardRequest, std::sync::Arc<crate::foreground::Ticket>) {
+        let ticket = crate::foreground::Ticket::new();
+        let request = ForwardRequest {
+            window: crate::desktop::WindowId(0x10),
+            ticket: ticket.clone(),
+        };
+        (request, ticket)
+    }
+
+    #[test]
+    fn a_request_to_bring_a_window_forward_keeps_its_place_and_is_never_merged_into() {
+        let mut inbox = Inbox::default();
+        // Half full, so moves would merge into the move queued just before them.
+        for _ in 0..MERGE_FROM {
+            assert_eq!(inbox.admit(key(true), IDLE), Admission::Queued);
+        }
+        assert_eq!(
+            inbox.admit(pen(PencilPhase::Moved, 0.1), IDLE),
+            Admission::Queued
+        );
+        assert_eq!(inbox.admit_forward(forward().0, IDLE), Admission::Queued);
+        assert_eq!(
+            inbox.admit(pen(PencilPhase::Moved, 0.2), IDLE),
+            Admission::Queued,
+            "not merged across the request"
+        );
+        for _ in 0..MERGE_FROM {
+            inbox.take_event();
+        }
+        assert_eq!(inbox.take_event(), Some(pen(PencilPhase::Moved, 0.1)));
+        assert!(matches!(inbox.take(), Some(Work::BringForward(_))));
+        assert_eq!(inbox.take_event(), Some(pen(PencilPhase::Moved, 0.2)));
+    }
+
+    #[test]
+    fn a_request_that_does_not_fit_is_dropped_and_clearing_discards_one_that_did() {
+        let mut inbox = Inbox::default();
+        let (request, ticket) = forward();
+        assert_eq!(
+            inbox.admit_forward(request, (MAX_PENDING_OPERATIONS, 0)),
+            Admission::Dropped
+        );
+        assert_eq!(
+            ticket.wait(std::time::Duration::ZERO),
+            crate::foreground::Waited::Discarded
+        );
+        let (request, ticket) = forward();
+        assert_eq!(inbox.admit_forward(request, IDLE), Admission::Queued);
+        inbox.clear();
+        assert_eq!(
+            ticket.wait(std::time::Duration::ZERO),
+            crate::foreground::Waited::Discarded
         );
     }
 }

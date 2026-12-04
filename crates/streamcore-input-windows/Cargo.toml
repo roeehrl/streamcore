@@ -36,7 +36,30 @@ windows = { workspace = true, features = [
     "Win32_UI_Input_Pointer",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+    # WinRT: the pen settings (`ink::pen_settings`), which Win32 does not expose.
+    "UI_Input_Inking",
 ] }
+# The named-pipe helpers (`ipc`, the `ipc` feature) hand out tokio's named pipes.
+tokio = { workspace = true, optional = true }
+
+[features]
+# `ipc`: a named-pipe server only the current user (and LocalSystem) can open, and a check that a
+# pipe's server runs as the current user, for a host's single-instance pipe. Off by default, so
+# a host that does not need it does not build tokio's named pipes here.
+ipc = [
+    "dep:tokio",
+    "windows/Win32_Security",
+    "windows/Win32_Security_Authorization",
+    "windows/Win32_System_Pipes",
+]
+
+[target.'cfg(windows)'.dev-dependencies]
+# The `ipc` tests and examples/pipe.rs run a runtime.
+tokio = { workspace = true }
+
+[[example]]
+name = "pipe"
+required-features = ["ipc"]
 
 # Not `[lints] workspace = true`: every Win32 call is an `unsafe fn` in windows-rs, so this crate
 # cannot inherit `unsafe_code = "forbid"`. As in streamcore-video-windows, unsafe stays denied
