@@ -67,15 +67,21 @@ options:
                              test: every hardware encoder create fails with HRESULT (hex) instead,
                              in the first N create rounds (default every round; a create that
                              retries uses two, and the bench's probe creates once before the stream)
-  --capture auto|wgc|dxgi    bench: how a display is captured: WGC, then Desktop Duplication where WGC
-                             is not supported, fails or delivers no frame (default, as streams do),
-                             WGC only, or Desktop Duplication only (measures that fallback on any PC;
-                             it needs the display on the stream's adapter). A window is WGC only
+  --capture auto|wgc|dxgi|gdi
+                             bench: how a display is captured: WGC, then Desktop Duplication where WGC
+                             is not supported, fails or delivers no frame, then GDI where neither can
+                             (default, as streams do), or that one method only (measures a fallback on
+                             any PC; Desktop Duplication needs the display on the stream's adapter).
+                             A window is WGC only
   --fail-wgc HRESULT[:N]|frames[:N]
                              test: every WGC capture fails to start with HRESULT (hex), or starts and
                              delivers no frame (`frames`), so the fallback takes over; with :N only
                              the first N sessions do (a transient code such as 80004005, or frames,
                              then has WGC tried again after 15 s and take the display back)
+  --fail-dxgi HRESULT[:N]    test: every Desktop Duplication made fails with HRESULT (hex) instead, or
+                             the first N (a transient code such as 80070005 then has GDI stand in
+                             and Desktop Duplication come back after 15 s). Process-wide: every
+                             duplication of the run counts, of any capture or display
   --json PATH                also write the report as JSON
 ";
 
@@ -161,6 +167,10 @@ pub struct Options {
     pub capture: CaptureChoice,
     /// `--fail-wgc`: the failure injected into WGC.
     pub fail_wgc: Option<InjectedWgcFailure>,
+    /// `--fail-dxgi`: the `HRESULT` injected into Desktop Duplication, and how many duplications
+    /// it applies to (`None`: all), counted across the whole process
+    /// (`sys::dupl::fail_duplication`).
+    pub fail_dxgi: Option<(u32, Option<u32>)>,
     pub json: Option<String>,
 }
 
@@ -198,6 +208,7 @@ impl Options {
             fail_hardware: None,
             capture: CaptureChoice::Auto,
             fail_wgc: None,
+            fail_dxgi: None,
             json: None,
         }
     }
@@ -215,7 +226,8 @@ impl Options {
     }
 }
 
-/// `--fail-hardware`'s value: `HRESULT` in hex (with or without `0x`), then `:N` rounds.
+/// `--fail-hardware`'s and `--fail-dxgi`'s value: `HRESULT` in hex (with or without `0x`), then
+/// `:N` rounds.
 fn fail_hardware(v: &str) -> Option<(u32, Option<u32>)> {
     let (code, rounds) = match v.split_once(':') {
         Some((code, rounds)) => (code, Some(rounds.parse().ok().filter(|&n: &u32| n > 0)?)),
@@ -447,12 +459,17 @@ pub fn parse(args: Vec<String>) -> Result<Options, String> {
                     Some("auto") => CaptureChoice::Auto,
                     Some("wgc") => CaptureChoice::Wgc,
                     Some("dxgi") => CaptureChoice::DesktopDuplication,
+                    Some("gdi") => CaptureChoice::Gdi,
                     other => return Err(format!("--capture: bad value {other:?}")),
                 }
             }
             "--fail-wgc" => {
                 let v = it.next().ok_or("--fail-wgc needs a value")?;
                 o.fail_wgc = Some(fail_wgc(&v).ok_or(format!("--fail-wgc: bad value {v}"))?);
+            }
+            "--fail-dxgi" => {
+                let v = it.next().ok_or("--fail-dxgi needs a value")?;
+                o.fail_dxgi = Some(fail_hardware(&v).ok_or(format!("--fail-dxgi: bad value {v}"))?);
             }
             "--json" => o.json = Some(it.next().ok_or("--json needs a path")?),
             other => return Err(format!("unknown option {other}")),
@@ -588,6 +605,7 @@ mod tests {
             ("auto", CaptureChoice::Auto),
             ("wgc", CaptureChoice::Wgc),
             ("dxgi", CaptureChoice::DesktopDuplication),
+            ("gdi", CaptureChoice::Gdi),
         ] {
             let o = parse(args(&format!("bench --capture {value}"))).unwrap();
             assert_eq!(o.capture, choice, "{value}");
@@ -609,6 +627,17 @@ mod tests {
             let o = parse(args(&format!("bench --fail-wgc {value}"))).unwrap();
             assert_eq!(o.fail_wgc, want, "{value}");
         }
+        assert_eq!(parse(args("bench")).unwrap().fail_dxgi, None);
+        assert_eq!(
+            parse(args("bench --fail-dxgi 887A0004")).unwrap().fail_dxgi,
+            Some((0x887A_0004, None))
+        );
+        assert_eq!(
+            parse(args("bench --fail-dxgi 0x80070005:1"))
+                .unwrap()
+                .fail_dxgi,
+            Some((0x8007_0005, Some(1)))
+        );
         assert!(parse(args("bench --window Notepad --capture wgc")).is_ok());
         for bad in [
             "bench --capture",
@@ -620,6 +649,10 @@ mod tests {
             "bench --fail-wgc frames:x",
             "bench --fail-wgc 0:1",
             "bench --window Notepad --capture dxgi",
+            "bench --window Notepad --capture gdi",
+            "bench --fail-dxgi",
+            "bench --fail-dxgi 0",
+            "bench --fail-dxgi 80070005:0",
         ] {
             assert!(parse(args(bad)).is_err(), "{bad}");
         }

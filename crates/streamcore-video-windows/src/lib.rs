@@ -19,7 +19,8 @@
 //! - `win::capture::WgcCapture`: `CaptureBackend` over Windows Graphics Capture on the encoder's
 //!   adapter, for a display, a region of one, or one window (`CaptureTarget::Window`, named by
 //!   the native window id of [`window`]); a display WGC cannot capture moves to DXGI Desktop
-//!   Duplication on a thread of its own (`win::fallback`, by the rules of [`capture_fallback`]);
+//!   Duplication, and then to GDI, on a thread of its own (`win::fallback`, by the rules of
+//!   [`capture_fallback`]);
 //! - `win::convert::VpConverter`: `Converter`, BGRA -> NV12 at the target size with
 //!   `ID3D11VideoProcessor`, fenced with an `ID3D11Fence`;
 //! - `win::encoder::MfEncoderFactory`: `EncoderFactory` and `StreamEncoder` over the Media

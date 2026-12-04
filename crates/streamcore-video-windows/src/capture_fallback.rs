@@ -1,15 +1,17 @@
 //! The rules of display capture's fallbacks (design doc 4.2), kept apart from the Windows calls so
 //! they are tested anywhere: the order the capture methods are tried in, which failures move a
-//! display to the next one, what a Desktop Duplication error means while it runs, and what a
-//! host is told about the method in effect.
+//! display to the next one, what a Desktop Duplication error means while it runs, how GDI is
+//! paced, and what a host is told about the method in effect.
 //!
 //! Windows.Graphics.Capture (WGC) comes first: it captures a display or a window on any adapter,
 //! and the compositor draws the pointer into it. Where WGC is not supported, fails, or delivers
 //! no frame, a display is captured with DXGI Desktop Duplication instead, which reads the
 //! output's desktop image on the adapter that drives it; the pointer comes separately and is
-//! drawn into the copy ([`crate::pointer`]). Where WGC delivered no frame or failed for a reason
-//! that passes, it is tried again later ([`retries_later`]) and takes the display back once it
-//! delivers. A window has WGC only.
+//! drawn into the copy ([`crate::pointer`]). Where that is not available either (a display-only
+//! driver, a display on another adapter, a rotated display), GDI copies the screen into memory
+//! with `BitBlt`, which works on any driver, and the copy is uploaded to the stream's device.
+//! A method passed over for a reason that passes is tried again later ([`retries_later`]) and
+//! takes the display back once it works. A window has WGC only.
 
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -21,6 +23,10 @@ pub enum CaptureMethod {
     Wgc,
     /// DXGI Desktop Duplication: a display, on the adapter that drives it, on a thread of its own.
     DesktopDuplication,
+    /// GDI `BitBlt` from the screen into memory, polled at the stream's frame interval (about 30
+    /// times a second while it has none) and uploaded: a display, on any driver, on a thread of
+    /// its own. Every frame costs the CPU.
+    Gdi,
 }
 
 impl CaptureMethod {
@@ -29,7 +35,14 @@ impl CaptureMethod {
         match self {
             CaptureMethod::Wgc => "Windows.Graphics.Capture",
             CaptureMethod::DesktopDuplication => "Desktop Duplication",
+            CaptureMethod::Gdi => "GDI",
         }
+    }
+
+    /// Whether every frame is copied by the CPU (GDI): the basic capture a host may want to
+    /// mention, slower and heavier than the others.
+    pub fn on_cpu(self) -> bool {
+        self == CaptureMethod::Gdi
     }
 }
 
@@ -44,14 +57,21 @@ pub enum CaptureChoice {
     Wgc,
     /// Desktop Duplication only, also where WGC works.
     DesktopDuplication,
+    /// GDI only, also where the others work.
+    Gdi,
 }
 
 /// The methods a display is tried with, in order, the first that starts being used.
 pub fn order(choice: CaptureChoice) -> Vec<CaptureMethod> {
     match choice {
-        CaptureChoice::Auto => vec![CaptureMethod::Wgc, CaptureMethod::DesktopDuplication],
+        CaptureChoice::Auto => vec![
+            CaptureMethod::Wgc,
+            CaptureMethod::DesktopDuplication,
+            CaptureMethod::Gdi,
+        ],
         CaptureChoice::Wgc => vec![CaptureMethod::Wgc],
         CaptureChoice::DesktopDuplication => vec![CaptureMethod::DesktopDuplication],
+        CaptureChoice::Gdi => vec![CaptureMethod::Gdi],
     }
 }
 
@@ -343,15 +363,21 @@ pub fn recreate_delay(failures: u32) -> Duration {
         .min(MAX_RECREATE_DELAY)
 }
 
-/// Whether a display that moved off `method` for `skip` tries it again later, while the next
-/// method keeps the picture coming. WGC is tried again when it delivered no first frame (a
-/// display asleep when the stream started, a GPU too busy to compose in time) or failed to start
-/// for a reason that passes; not when it is not supported or not available, which a later try
-/// does not change.
+/// Whether a display that moved off `method` for `skip` tries it again later, while a method
+/// after it keeps the picture coming: WGC when it delivered no first frame (a display asleep
+/// when the stream started, a GPU too busy to compose in time) or failed to start for a reason
+/// that passes; Desktop Duplication when it failed at its start for a reason that passes (access
+/// denied while the secure desktop is up, too many duplications of the output), with GDI as the
+/// stopgap. Not a method that is not supported or not available, which a later try does not
+/// change.
 pub fn retries_later(method: CaptureMethod, skip: CaptureSkip) -> bool {
     let passes = matches!(skip, CaptureSkip::Failed(code)
         if classify_capture_error(code) == CaptureFailure::Transient);
-    method == CaptureMethod::Wgc && (passes || skip == CaptureSkip::NoFrames)
+    match method {
+        CaptureMethod::Wgc => passes || skip == CaptureSkip::NoFrames,
+        CaptureMethod::DesktopDuplication => passes,
+        CaptureMethod::Gdi => false,
+    }
 }
 
 /// The first wait before a method passed over is tried again ([`retries_later`]); each try that
@@ -375,10 +401,43 @@ pub fn waits_out(skip: CaptureSkip) -> bool {
 }
 
 /// How long a capture thread waits before it takes the next frame, `since_last_ns` after it
-/// delivered one, for a minimum interval of `min_interval_ns` (0: none). Frames that came
-/// meanwhile are not lost: Desktop Duplication accumulates them into its next one.
-pub fn wait_before_next(since_last_ns: Option<u64>, min_interval_ns: u64) -> u64 {
-    since_last_ns.map_or(0, |since| min_interval_ns.saturating_sub(since))
+/// delivered one (Desktop Duplication) or last looked (GDI), for an interval of `interval_ns`
+/// (0: none). Frames that came meanwhile are not lost: Desktop Duplication accumulates them
+/// into its next one, and GDI copies the screen as it is when it looks.
+pub fn wait_before_next(since_last_ns: Option<u64>, interval_ns: u64) -> u64 {
+    since_last_ns.map_or(0, |since| interval_ns.saturating_sub(since))
+}
+
+/// The interval GDI looks at the screen at while the stream sets none: about 30 times a second
+/// (or the display's refresh interval, if that is longer). Each look is a copy of the whole
+/// screen, a pass over every pixel, a compare and an upload, all on the CPU, so the refresh rate
+/// (60 Hz and up) would cost more than a basic capture is worth.
+pub const GDI_IDLE_POLL_NS: u64 = 33_333_333;
+
+/// The interval GDI looks at the screen at: the stream's frame interval (its minimum interval),
+/// else [`GDI_IDLE_POLL_NS`]. GDI has no event for a change, so it polls, and delivers a frame
+/// only when the copy differs from the last one.
+pub fn gdi_poll_interval_ns(min_interval_ns: u64, refresh_ns: Option<u64>) -> u64 {
+    match (min_interval_ns, refresh_ns) {
+        (0, Some(refresh)) => refresh.max(GDI_IDLE_POLL_NS),
+        (0, None) => GDI_IDLE_POLL_NS,
+        (min, _) => min,
+    }
+}
+
+/// Makes every pixel of a BGRA `frame` opaque (`BitBlt` leaves the alpha byte undefined, and a
+/// video processor may blend by it), then says whether it differs from `last`, the previous
+/// frame, which it replaces when it does. An empty `last` always differs.
+pub fn opaque_and_changed(frame: &mut [u8], last: &mut Vec<u8>) -> bool {
+    for px in frame.as_chunks_mut::<4>().0 {
+        px[3] = 0xFF;
+    }
+    if last.as_slice() == &*frame {
+        return false;
+    }
+    last.clear();
+    last.extend_from_slice(frame);
+    true
 }
 
 #[cfg(test)]
@@ -396,16 +455,22 @@ mod tests {
 
     #[test]
     fn the_order_starts_with_wgc_and_a_choice_leaves_the_others_out() {
-        use CaptureMethod::{DesktopDuplication, Wgc};
-        assert_eq!(order(CaptureChoice::Auto), vec![Wgc, DesktopDuplication]);
+        use CaptureMethod::{DesktopDuplication, Gdi, Wgc};
+        assert_eq!(
+            order(CaptureChoice::Auto),
+            vec![Wgc, DesktopDuplication, Gdi]
+        );
         assert_eq!(order(CaptureChoice::Wgc), vec![Wgc]);
         assert_eq!(
             order(CaptureChoice::DesktopDuplication),
             vec![DesktopDuplication]
         );
+        assert_eq!(order(CaptureChoice::Gdi), vec![Gdi]);
         assert!(window_allowed(CaptureChoice::Auto));
         assert!(window_allowed(CaptureChoice::Wgc));
         assert!(!window_allowed(CaptureChoice::DesktopDuplication));
+        assert!(!window_allowed(CaptureChoice::Gdi));
+        assert!(Gdi.on_cpu() && !Wgc.on_cpu() && !DesktopDuplication.on_cpu());
     }
 
     #[test]
@@ -432,7 +497,7 @@ mod tests {
 
     #[test]
     fn a_wgc_failure_moves_a_display_on_unless_the_device_is_lost() {
-        use CaptureMethod::{DesktopDuplication, Wgc};
+        use CaptureMethod::{DesktopDuplication, Gdi, Wgc};
         // Any failure, a transient one too, and no frames at all: the next method.
         for skip in [
             CaptureSkip::NotSupported,
@@ -464,15 +529,89 @@ mod tests {
             after_failure(Wgc, CaptureSkip::Forced, CaptureChoice::DesktopDuplication),
             AfterFailure::Next(CaptureSkip::Forced)
         );
-        // Desktop Duplication is the last method.
+        // Desktop Duplication moves on to GDI, which is the last method.
+        for skip in [
+            CaptureSkip::OtherAdapter,
+            CaptureSkip::Rotated,
+            CaptureSkip::NotAvailable(DXGI_ERROR_UNSUPPORTED),
+            CaptureSkip::Failed(E_ACCESSDENIED),
+        ] {
+            assert_eq!(
+                after_failure(DesktopDuplication, skip, CaptureChoice::Auto),
+                AfterFailure::Next(skip)
+            );
+            assert_eq!(
+                after_failure(DesktopDuplication, skip, CaptureChoice::DesktopDuplication),
+                AfterFailure::Stop(skip)
+            );
+        }
         assert_eq!(
-            after_failure(
-                DesktopDuplication,
-                CaptureSkip::OtherAdapter,
-                CaptureChoice::Auto
-            ),
-            AfterFailure::Stop(CaptureSkip::OtherAdapter)
+            after_failure(Gdi, CaptureSkip::Failed(E_FAIL), CaptureChoice::Auto),
+            AfterFailure::Stop(CaptureSkip::Failed(E_FAIL))
         );
+    }
+
+    #[test]
+    fn gdi_polls_at_the_streams_interval() {
+        assert_eq!(
+            gdi_poll_interval_ns(33_333_333, Some(16_666_667)),
+            33_333_333
+        );
+        assert_eq!(gdi_poll_interval_ns(8_333_333, None), 8_333_333);
+        // No stream interval: about 30 a second, not the refresh rate.
+        assert_eq!(gdi_poll_interval_ns(0, Some(6_944_444)), GDI_IDLE_POLL_NS);
+        assert_eq!(gdi_poll_interval_ns(0, Some(16_666_667)), GDI_IDLE_POLL_NS);
+        assert_eq!(gdi_poll_interval_ns(0, None), GDI_IDLE_POLL_NS);
+        assert_eq!(gdi_poll_interval_ns(0, Some(0)), GDI_IDLE_POLL_NS);
+        assert_eq!(gdi_poll_interval_ns(0, Some(50_000_000)), 50_000_000);
+        // Each look is timed from the last, not from the last frame delivered.
+        assert_eq!(wait_before_next(Some(10_000_000), 33_333_333), 23_333_333);
+    }
+
+    #[test]
+    fn a_gdi_frame_is_made_opaque_and_delivered_only_when_it_changed() {
+        let mut last = Vec::new();
+        let mut frame = vec![1, 2, 3, 0, 4, 5, 6, 7];
+        assert!(opaque_and_changed(&mut frame, &mut last));
+        assert_eq!(frame, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+        assert_eq!(last, frame);
+        // The same picture, whatever its alpha bytes say: no frame.
+        let mut same = vec![1, 2, 3, 9, 4, 5, 6, 0];
+        assert!(!opaque_and_changed(&mut same, &mut last));
+        let mut other = vec![1, 2, 4, 0, 4, 5, 6, 0];
+        assert!(opaque_and_changed(&mut other, &mut last));
+        assert_eq!(last, vec![1, 2, 4, 255, 4, 5, 6, 255]);
+        // A cleared `last` (a frame that could not be delivered) makes the next one count.
+        last.clear();
+        assert!(opaque_and_changed(&mut other, &mut last));
+    }
+
+    #[test]
+    fn gdi_is_a_stopgap_only_for_a_duplication_that_failed_for_a_while() {
+        use CaptureMethod::{DesktopDuplication, Wgc};
+        assert!(retries_later(
+            DesktopDuplication,
+            CaptureSkip::Failed(E_ACCESSDENIED)
+        ));
+        assert!(retries_later(
+            DesktopDuplication,
+            CaptureSkip::Failed(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE)
+        ));
+        for skip in [
+            CaptureSkip::OtherAdapter,
+            CaptureSkip::Rotated,
+            CaptureSkip::NotAvailable(DXGI_ERROR_UNSUPPORTED),
+            CaptureSkip::Failed(DXGI_ERROR_DEVICE_REMOVED),
+            CaptureSkip::Forced,
+        ] {
+            assert!(!retries_later(DesktopDuplication, skip), "{skip:?}");
+        }
+        assert!(!retries_later(DesktopDuplication, CaptureSkip::NoFrames));
+        assert!(retries_later(Wgc, CaptureSkip::NoFrames));
+        assert_eq!(retry_later_delay(0), Duration::from_secs(15));
+        assert_eq!(retry_later_delay(1), Duration::from_secs(30));
+        assert_eq!(retry_later_delay(4), Duration::from_secs(240));
+        assert_eq!(retry_later_delay(u32::MAX), MAX_RETRY_LATER);
     }
 
     #[test]
@@ -540,7 +679,7 @@ mod tests {
 
     #[test]
     fn wgc_is_tried_again_later_only_for_a_failure_that_passes() {
-        use CaptureMethod::{DesktopDuplication, Wgc};
+        use CaptureMethod::{Gdi, Wgc};
         for skip in [
             CaptureSkip::NoFrames,
             CaptureSkip::Failed(E_FAIL),
@@ -556,10 +695,7 @@ mod tests {
         ] {
             assert!(!retries_later(Wgc, skip), "{skip:?}");
         }
-        assert!(!retries_later(
-            DesktopDuplication,
-            CaptureSkip::Failed(E_FAIL)
-        ));
+        assert!(!retries_later(Gdi, CaptureSkip::Failed(E_FAIL)));
         assert_eq!(retry_later_delay(0), Duration::from_secs(15));
         assert_eq!(retry_later_delay(1), Duration::from_secs(30));
         assert_eq!(retry_later_delay(4), Duration::from_secs(240));
