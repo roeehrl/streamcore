@@ -1,6 +1,6 @@
 //! A display captured on a thread of its own, with the methods after WGC (design doc 4.2:
-//! Desktop Duplication when WGC shows nothing). `WgcCapture` starts one when WGC is not
-//! supported, fails to start, or delivers no first frame; the rules are in
+//! Desktop Duplication when WGC shows nothing, GDI when neither can). `WgcCapture` starts one
+//! when WGC is not supported, fails to start, or delivers no first frame; the rules are in
 //! [`crate::capture_fallback`].
 //!
 //! [`spawn`] returns at once: the thread opens the first method that works and reports that
@@ -29,16 +29,30 @@
 //! when it reports only a pointer change, so a still desktop shows from the start and after a
 //! new duplication. A display turned to a rotated orientation, with no method after this one,
 //! keeps the last picture and is looked at again once a second until it is upright.
+//!
+//! **GDI** (`sys::gdi`) has no event for a change: the thread copies the screen once every frame
+//! interval of the stream (about 30 times a second while the stream has none), with the
+//! pointer drawn in by Windows when the capture shows it, makes the copy opaque, and delivers it
+//! only when it differs from the last one, uploaded into a pool texture. A display that moved or
+//! changed size is copied from its new rectangle; one whose monitor is gone ends the capture with
+//! `source_gone` (`SourceGone::Unavailable`). A failure that passes keeps the last picture
+//! and tries again. When GDI took over because Desktop Duplication failed at its start for a
+//! reason that passes, the thread tries Desktop Duplication again after
+//! [`crate::capture_fallback::FIRST_RETRY_LATER`], then at doubling intervals, and goes back to
+//! it once it works.
 
 use super::capture::{Notes, capture_info};
 use super::surfaces::{Entry, Hold, Surfaces, TexturePool};
 use super::sys::com::{Event, Mmcss, now_ns, wait_handle};
-use super::sys::d3d::{Gpu, PhysicalPixels, RegionReadback};
+use super::sys::d3d::{Gpu, PhysicalPixels, RegionReadback, monitor_rect_now};
 use super::sys::dupl::{Duplication, OpenError};
+use super::sys::gdi::ScreenCopy;
 use crate::capture_fallback::{
-    ACQUIRE_SLICE_MS, AfterFailure, CaptureChoice, CaptureInEffect, CaptureMethod, CaptureSkip,
-    DEVICE_LOST_WAIT, DuplicationStep, MAX_RECREATE_DELAY, PassedOver, after_acquire,
-    after_failure, after_recreate, skip_for, wait_before_next, waits_out,
+    ACQUIRE_SLICE_MS, AfterFailure, CaptureChoice, CaptureFailure, CaptureInEffect, CaptureMethod,
+    CaptureSkip, DEVICE_LOST_WAIT, DuplicationStep, MAX_RECREATE_DELAY, PassedOver, after_acquire,
+    after_failure, after_recreate, classify_capture_error, gdi_poll_interval_ns,
+    opaque_and_changed, recreate_delay, retries_later, retry_later_delay, skip_for,
+    wait_before_next, waits_out,
 };
 use crate::pointer::{self, PointerShape};
 use crate::trace::Recorder;
@@ -138,6 +152,8 @@ pub struct Params {
     /// The display's monitor (`OutputDesc::hmonitor`).
     pub hmonitor: usize,
     pub refresh_ns: Option<u64>,
+    /// The size the stream was told when the capture opened (the display's desktop rectangle).
+    pub size: (u32, u32),
     pub events: Arc<dyn CaptureEvents>,
     pub gpu: Arc<Gpu>,
     pub surfaces: Arc<Surfaces>,
@@ -174,11 +190,22 @@ enum Grab {
     Next(CaptureSkip),
     /// The device is gone.
     DeviceLost,
+    /// The display is gone (its monitor has no rectangle any more).
+    Gone,
 }
 
 trait Grabber {
     /// Waits up to `timeout_ms` for a new picture; `cursor`: draw the pointer into it.
     fn grab(&mut self, timeout_ms: u32, cursor: bool) -> Grab;
+
+    /// The size of the frames it delivers.
+    fn size(&self) -> (u32, u32);
+
+    /// It looks for a change once every interval (GDI) rather than waiting for one: the interval
+    /// runs from the last look, not from the last frame.
+    fn polls(&self) -> bool {
+        false
+    }
 }
 
 /// Starts the thread and returns at once: the thread opens a method and calls `on_open` with
@@ -205,6 +232,7 @@ fn open(p: &Params, method: CaptureMethod) -> Result<Box<dyn Grabber>, CaptureSk
         CaptureMethod::DesktopDuplication => {
             DuplicationGrabber::open(p).map(|g| Box::new(g) as Box<dyn Grabber>)
         }
+        CaptureMethod::Gdi => GdiGrabber::open(p).map(|g| Box::new(g) as Box<dyn Grabber>),
         // WGC runs on the executor, never here.
         CaptureMethod::Wgc => Err(CaptureSkip::Forced),
     }
@@ -234,6 +262,71 @@ fn open_from(p: &Params, from: usize) -> Result<(usize, Box<dyn Grabber>), Media
     Err(MediaError::Unsupported)
 }
 
+/// A stopgap GDI capture's next try at Desktop Duplication.
+struct RetryLater {
+    /// Tries that failed so far.
+    tries: u32,
+    at_ns: u64,
+}
+
+impl RetryLater {
+    fn after(tries: u32) -> Self {
+        Self {
+            tries,
+            at_ns: now_ns().saturating_add(retry_later_delay(tries).as_nanos() as u64),
+        }
+    }
+}
+
+/// When the method opened at `index` is GDI standing in for Desktop Duplication that failed at
+/// its start for a reason that passes: the first try at Desktop Duplication again.
+fn retry_plan(p: &Params, index: usize) -> Option<RetryLater> {
+    let gdi = p.methods[index] == CaptureMethod::Gdi;
+    let stopgap = lock(&p.in_effect)
+        .passed_over
+        .iter()
+        .any(|o| o.method == CaptureMethod::DesktopDuplication && retries_later(o.method, o.skip));
+    (gdi && stopgap).then(|| RetryLater::after(0))
+}
+
+/// Tries Desktop Duplication again once `retry` is due; on success it is the method in effect
+/// and no longer passed over.
+fn retry_duplication(p: &Params, retry: &mut Option<RetryLater>) -> Option<DuplicationGrabber> {
+    let due = retry.as_ref().is_some_and(|r| now_ns() >= r.at_ns);
+    if !due {
+        return None;
+    }
+    let method = CaptureMethod::DesktopDuplication;
+    match DuplicationGrabber::open(p) {
+        Ok(g) => {
+            let mut in_effect = lock(&p.in_effect);
+            in_effect.method = method;
+            in_effect.passed_over.retain(|o| o.method != method);
+            *retry = None;
+            Some(g)
+        }
+        Err(skip) => {
+            for o in lock(&p.in_effect).passed_over.iter_mut() {
+                if o.method == method {
+                    o.skip = skip;
+                }
+            }
+            let tries = retry.as_ref().map_or(0, |r| r.tries).saturating_add(1);
+            *retry = retries_later(method, skip).then(|| RetryLater::after(tries));
+            None
+        }
+    }
+}
+
+/// Tells the stream about a new size after the capture moved to another method.
+fn switched(p: &Params, control: &Control, from: (u32, u32), to: (u32, u32)) {
+    p.notes
+        .note(format!("capture: {}", lock(&p.in_effect).describe()));
+    if from != to {
+        resized(p, control, to);
+    }
+}
+
 fn run(p: Params, control: &Control, on_open: OnOpen) {
     // Desktop coordinates and duplication in physical pixels, whatever the host's awareness.
     let _physical = PhysicalPixels::new();
@@ -259,17 +352,39 @@ fn run(p: Params, control: &Control, on_open: OnOpen) {
     if let Err(e) = &mmcss {
         p.notes.note_once(format!("capture thread MMCSS: {e}"));
     }
+    // The method's frames have another size than the stream was told (a scaled desktop).
+    if grabber.size() != p.size {
+        resized(&p, control, grabber.size());
+    }
+    let mut retry = retry_plan(&p, index);
+    // When the last frame was delivered, and when GDI last looked.
     let mut last: Option<u64> = None;
+    let mut looked: Option<u64> = None;
     while !control.stopped() {
-        let min = crate::clock::capture_min_interval_ns(
-            control.min_interval_ns.load(Ordering::Relaxed),
-            p.refresh_ns,
-        );
-        let wait = wait_before_next(last.map(|t| now_ns().saturating_sub(t)), min);
+        if let Some(g) = retry_duplication(&p, &mut retry) {
+            let from = grabber.size();
+            index = p
+                .methods
+                .iter()
+                .position(|m| *m == CaptureMethod::DesktopDuplication)
+                .unwrap_or(index);
+            grabber = Box::new(g);
+            switched(&p, control, from, grabber.size());
+            continue;
+        }
+        let min = control.min_interval_ns.load(Ordering::Relaxed);
+        let wait = if grabber.polls() {
+            let poll = gdi_poll_interval_ns(min, p.refresh_ns);
+            wait_before_next(looked.map(|t| now_ns().saturating_sub(t)), poll)
+        } else {
+            let min = crate::clock::capture_min_interval_ns(min, p.refresh_ns);
+            wait_before_next(last.map(|t| now_ns().saturating_sub(t)), min)
+        };
         if wait > 0 {
             control.sleep(Duration::from_nanos(wait));
             continue;
         }
+        looked = Some(now_ns());
         match grabber.grab(ACQUIRE_SLICE_MS, control.cursor.load(Ordering::Relaxed)) {
             Grab::Frame { texture, pool, h0 } => {
                 let mut frame = Some((texture, pool));
@@ -296,6 +411,14 @@ fn run(p: Params, control: &Control, on_open: OnOpen) {
                 );
                 control.sleep(DEVICE_LOST_WAIT);
             }
+            Grab::Gone => {
+                p.notes.note(format!(
+                    "capture: {}: the display is gone",
+                    p.methods[index].name()
+                ));
+                control.tell(|| (p.gone)(SourceGone::Unavailable));
+                return;
+            }
             Grab::Next(skip) => {
                 let method = p.methods[index];
                 let next = match after_failure(method, skip, p.choice) {
@@ -318,9 +441,10 @@ fn run(p: Params, control: &Control, on_open: OnOpen) {
                 };
                 match next {
                     Some((i, g)) => {
+                        let from = grabber.size();
                         (index, grabber) = (i, g);
-                        p.notes
-                            .note(format!("capture: {}", lock(&p.in_effect).describe()));
+                        retry = retry_plan(&p, index);
+                        switched(&p, control, from, grabber.size());
                     }
                     None => {
                         p.notes.note(format!(
@@ -504,6 +628,10 @@ impl DuplicationGrabber {
 }
 
 impl Grabber for DuplicationGrabber {
+    fn size(&self) -> (u32, u32) {
+        self.pool.size
+    }
+
     fn grab(&mut self, timeout_ms: u32, cursor: bool) -> Grab {
         if self.pending
             && let frame @ Grab::Frame { .. } = self.compose(cursor, None)
@@ -564,5 +692,122 @@ impl Grabber for DuplicationGrabber {
             return Grab::Nothing;
         }
         self.compose(cursor, frame.present_ns)
+    }
+}
+
+/// The display copied with GDI, polled.
+struct GdiGrabber {
+    gpu: Arc<Gpu>,
+    hmonitor: usize,
+    notes: Arc<Notes>,
+    screen: ScreenCopy,
+    pool: Arc<TexturePool>,
+    /// The last frame delivered, opaque; empty when the next copy must be delivered whatever it
+    /// holds.
+    last: Vec<u8>,
+    /// Copies that failed in a row.
+    failures: u32,
+}
+
+/// `E_FAIL`: the display has no rectangle (it is gone).
+const E_FAIL: u32 = 0x8000_4005;
+
+impl GdiGrabber {
+    fn open(p: &Params) -> Result<Self, CaptureSkip> {
+        let rect = monitor_rect_now(p.hmonitor).ok_or(CaptureSkip::Failed(E_FAIL))?;
+        let screen = ScreenCopy::new(rect).map_err(skip_for)?;
+        Ok(Self {
+            gpu: p.gpu.clone(),
+            hmonitor: p.hmonitor,
+            notes: p.notes.clone(),
+            pool: TexturePool::new(screen.size()),
+            screen,
+            last: Vec::new(),
+            failures: 0,
+        })
+    }
+
+    /// A copy that failed with `code`: the next method when GDI cannot capture, else the last
+    /// picture kept and another try after a wait.
+    fn failed(&mut self, code: u32) -> Grab {
+        match classify_capture_error(code) {
+            CaptureFailure::NotAvailable => Grab::Next(CaptureSkip::NotAvailable(code)),
+            CaptureFailure::DeviceLost => Grab::DeviceLost,
+            CaptureFailure::Transient => {
+                self.failures = self.failures.saturating_add(1);
+                if self.failures == 1 {
+                    self.notes.note_once(format!(
+                        "GDI: the screen could not be copied (0x{code:08X}); the last picture \
+                         stays until it can"
+                    ));
+                }
+                Grab::Wait(recreate_delay(self.failures))
+            }
+        }
+    }
+
+    /// Follows the display to a new rectangle; `Resized` when its size changed, `Gone` when its
+    /// monitor has none (unplugged, or its handle no longer valid).
+    fn follow(&mut self) -> Result<Option<Grab>, u32> {
+        let Some(rect) = monitor_rect_now(self.hmonitor) else {
+            return Ok(Some(Grab::Gone));
+        };
+        if rect == self.screen.rect() {
+            return Ok(None);
+        }
+        self.screen = ScreenCopy::new(rect)?;
+        self.last.clear();
+        let size = self.screen.size();
+        if size == self.pool.size {
+            return Ok(None);
+        }
+        self.pool = TexturePool::new(size);
+        Ok(Some(Grab::Resized(size)))
+    }
+}
+
+impl Grabber for GdiGrabber {
+    fn size(&self) -> (u32, u32) {
+        self.pool.size
+    }
+
+    fn polls(&self) -> bool {
+        true
+    }
+
+    fn grab(&mut self, _timeout_ms: u32, cursor: bool) -> Grab {
+        match self.follow() {
+            Ok(Some(resized)) => return resized,
+            Ok(None) => {}
+            Err(code) => return self.failed(code),
+        }
+        let pixels = match self.screen.copy(cursor) {
+            Ok(pixels) => pixels,
+            Err(code) => return self.failed(code),
+        };
+        self.failures = 0;
+        if !opaque_and_changed(pixels, &mut self.last) {
+            return Grab::Nothing;
+        }
+        let Some(out) = self.pool.take(&self.gpu) else {
+            // Every texture is held: the next look delivers what it finds.
+            self.last.clear();
+            return Grab::Nothing;
+        };
+        let (w, h) = self.pool.size;
+        if self
+            .gpu
+            .upload(&out, (0, 0, w, h), &self.last, w as usize * 4)
+            .is_err()
+        {
+            self.pool.give(out);
+            self.last.clear();
+            return Grab::Nothing;
+        }
+        Grab::Frame {
+            texture: out,
+            pool: self.pool.clone(),
+            h0: None,
+        }
     }
 }

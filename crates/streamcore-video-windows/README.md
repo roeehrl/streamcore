@@ -1,7 +1,7 @@
 # streamcore-video-windows
 
 The Windows backend for `streamcore-video`: Windows.Graphics.Capture on the chosen adapter,
-with DXGI Desktop Duplication as the fallback for a display WGC cannot capture, an
+with DXGI Desktop Duplication and then GDI as the fallbacks for a display WGC cannot capture, an
 `ID3D11VideoProcessor` for BGRA→NV12 scaling and conversion, and a Media Foundation
 hardware H.264 encoder, with Microsoft's software H.264 encoder as the last fallback where no
 hardware encoder works. It compiles only on Windows (`cfg(windows)`), behind two features that
@@ -133,10 +133,10 @@ encoder exists. `win::probe::run` is the bench's full probe, which also times th
     hardware create fail with that code (in the first N rounds), to exercise the classification,
     the retry and the stopgap on a PC whose hardware encoder works. `report` prints each
     adapter's create order.
-- **Desktop Duplication when WGC cannot capture a display.** A display is captured with WGC
-  first. It moves to DXGI Desktop Duplication (`IDXGIOutputDuplication`), on a thread of its
-  own (`win::fallback`), when WGC is not supported (`GraphicsCaptureSession::IsSupported` is
-  false), when the display's capture item cannot be made, when the session fails to start, or
+- **Desktop Duplication, then GDI, when WGC cannot capture a display.** A display is captured
+  with WGC first. It moves to DXGI Desktop Duplication (`IDXGIOutputDuplication`), on a thread
+  of its own (`win::fallback`), when WGC is not supported (`GraphicsCaptureSession::IsSupported`
+  is false), when the display's capture item cannot be made, when the session fails to start, or
   when it starts and no frame arrives within 2 s (`capture_fallback::WGC_FIRST_FRAME_NS`; WGC
   delivers a display's picture as soon as it starts, so silence means it will deliver none: a
   virtual display adapter, some remote sessions). A lost device is `DeviceLost`, never another
@@ -146,8 +146,8 @@ encoder exists. `win::probe::run` is the bench's full probe, which also times th
   - *WGC again.* Where WGC delivered no frame or failed to start for a reason that passes
     (`capture_fallback::retries_later`: not where it is not supported or not available), a
     one-shot timer on the executor tries it again after 15 s, then at doubling intervals up to
-    4 min (`FIRST_RETRY_LATER`, `MAX_RETRY_LATER`), while Desktop Duplication keeps the picture
-    coming: a display asleep when the stream started, or a GPU too busy to compose in time,
+    4 min (`FIRST_RETRY_LATER`, `MAX_RETRY_LATER`), while Desktop Duplication (or GDI) keeps the
+    picture coming: a display asleep when the stream started, or a GPU too busy to compose in time,
     gets WGC back (with rotation, any adapter, and the pointer drawn by the compositor). The
     new session is watched for its first frame as the first one was. Its first frame stops the
     thread (`Control::hand_over` waits out a frame the thread is delivering at that moment, so
@@ -159,8 +159,9 @@ encoder exists. `win::probe::run` is the bench's full probe, which also times th
     gives the method in use and each one passed over with why (`CaptureSkip`: `NotSupported`,
     `NotAvailable(HRESULT)`, `Failed(HRESULT)`, `NoFrames`, `OtherAdapter`, `Rotated`,
     `Forced`), and a note says the same. A host that wants to say so in its UI shows it when
-    `CaptureInEffect::fell_back()`. `caps()` is unchanged: the frames are BGRA textures on the
-    stream's device, as WGC's are.
+    `CaptureInEffect::fell_back()`, and can call GDI "basic capture" when
+    `CaptureInEffect::method.on_cpu()`. `caps()` is unchanged: the frames are BGRA textures on
+    the stream's device, as WGC's are.
   - *Where it works.* Duplication reads the desktop image on the adapter that drives the
     output, so the display must be one of the stream device's adapter's outputs: a display
     driven by another adapter (a hybrid laptop's other GPU, the adapter policy's option A) is
@@ -168,11 +169,13 @@ encoder exists. `win::probe::run` is the bench's full probe, which also times th
     `Rotated` rather than delivered on its side. It asks for BGRA (`DuplicateOutput1`, else
     `DuplicateOutput`); an image in any other format ends the method (`NotAvailable`). A
     display-only driver without duplication answers `DXGI_ERROR_UNSUPPORTED`. In each of these
-    cases no method is left: `start` answers `Unsupported`, or, after WGC delivered nothing,
-    the source is reported gone (`SourceGone::Unavailable`). While it runs, a frame of another
-    size than the duplication's makes a new duplication, and a display turned to a rotated
-    orientation keeps the last picture (a note says so) and is looked at again once a second
-    until it is upright, rather than ending the stream.
+    cases the capture moves to GDI. When no method is left (GDI failed too, or `--capture`
+    allowed only one), `start` answers `Unsupported`, or, after WGC delivered nothing, the
+    source is reported gone (`SourceGone::Unavailable`). While it runs, a frame of another size
+    than the duplication's makes a new duplication, and a display turned to a rotated
+    orientation moves to GDI; with Desktop Duplication alone (`--capture dxgi`) it keeps the
+    last picture (a note says so) and is looked at again once a second until it is upright,
+    rather than ending the stream.
   - *Frames.* `start` (and the first-frame watch) only starts the thread, which opens its
     method and answers the start's `op_done` itself (after the watch, it reports the source
     gone when no method opens), so a slow open never holds the executor; the stream's op
@@ -202,19 +205,47 @@ encoder exists. `win::probe::run` is the bench's full probe, which also times th
     desktop of a UAC prompt or the lock screen) makes a new duplication. While that fails for
     a reason that passes (access denied, not currently available), the stream keeps its last
     picture and the thread tries again after 50 ms, doubling to once a second. A new size is
-    reported with `layout_changed`; an answer that it cannot capture ends the method.
-  - *A window has WGC only.* Desktop Duplication captures whole outputs. Where WGC is not
+    reported with `layout_changed`; an answer that it cannot capture moves the capture to GDI.
+  - *GDI* (`sys::gdi`) is the basic capture that works on any display driver (a display-only
+    driver, a virtual machine's basic display, a display on another adapter, a rotated one),
+    at the CPU's cost. `BitBlt` (`SRCCOPY`) copies the display's rectangle from the screen into
+    a top-down 32-bit DIB section, already upright and in physical pixels. It is called without
+    `CAPTUREBLT`: under DWM (always on from Windows 8) the screen's device context reads the
+    composed desktop, layered windows included, and the flag is known to make the pointer
+    flicker, at every poll here. GDI has no event for a change, so the thread looks once every
+    frame interval of the stream (about 30 times a second while the stream has none, not at the
+    refresh rate: `gdi_poll_interval_ns`, `GDI_IDLE_POLL_NS`), makes the
+    copy opaque (`BitBlt` leaves alpha undefined, and the video processor may blend by it) and
+    delivers it only when it differs from the last one (`opaque_and_changed`), uploaded into a
+    pool texture; `source_present_ns` is unknown. The pointer, when the capture shows it, is
+    drawn into the copy by Windows (`GetCursorInfo`, `DrawIconEx`). A display that moves or
+    changes size is copied from its new rectangle, with `layout_changed`; one whose monitor is
+    gone (unplugged, or its handle no longer valid) ends the capture with `source_gone`
+    (`SourceGone::Unavailable`), and the stream re-plans as for any source gone. A copy that
+    fails for a reason that passes (the secure desktop) keeps the last picture and tries again
+    after 50 ms, doubling to once a second. When GDI took over because Desktop Duplication failed at
+    its start for a reason that passes (access denied, too many duplications of the output),
+    GDI is a stopgap: the thread tries Desktop Duplication again after 15 s, doubling to every
+    4 minutes (`retry_later_delay`), and goes back to it once it works, with a note and the
+    in-effect report updated.
+  - *A window has WGC only.* Desktop Duplication and GDI capture whole outputs. Where WGC is not
     supported, `open` of a `CaptureTarget::Window` answers `Unsupported`; a window session that
     fails to start answers as before. A host offers windows only where WGC works.
   - *Bench.* `bench --capture dxgi` captures with Desktop Duplication only, on any PC whose
-    display is on the stream's adapter (`--capture wgc` leaves it out; the default tries WGC
-    first). `--fail-wgc HRESULT` makes every WGC session fail to start with that code, and
-    `--fail-wgc frames` makes it start and deliver nothing, so the fallback can be exercised
-    where WGC works; `:N` (`--fail-wgc frames:1`, `--fail-wgc 80004005:1`) fails only the first
-    N sessions, so the later try at WGC takes the display back (after 15 s: run with the
-    default 30 s or longer). The report's `capture ...` line (and `capture` in the JSON) says
-    which method the stream ended on and why the others were passed over; the notes say each
-    move (`capture: ...`).
+    display is on the stream's adapter, and `--capture gdi` with GDI only (`--capture wgc`
+    leaves both out; the default tries WGC first). `--fail-wgc HRESULT` makes every WGC session
+    fail to start with that code, and `--fail-wgc frames` makes it start and deliver nothing;
+    `:N` (`--fail-wgc frames:1`, `--fail-wgc 80004005:1`) fails only the first N sessions, so
+    the later try at WGC takes the display back (after 15 s: run with the default 30 s or
+    longer). `--fail-dxgi HRESULT[:N]` makes every duplication made (or the first N) fail with
+    that code, so each fallback can be exercised where the methods before it work: a code that
+    passes, such as `80070005:1`, shows GDI standing in and Desktop Duplication coming back.
+    Unlike `--fail-wgc`, which a `WgcCapture` holds, `--fail-dxgi` is process-wide
+    (`sys::dupl::fail_duplication`, a test hook a host never calls): every duplication of the
+    run counts against N, of any capture or display. The report's `capture ...` line (and
+    `capture` in the JSON) says which method the stream ended on and why the others were passed
+    over; the notes say each move (`capture: ...`). With GDI, a synthetic run's capture rate is
+    reported as it is, without the check that the display is awake.
 - **Regions.** WGC captures the whole display (`region_in_surface: false`); the video
   processor crops `ConvertJob::source`, so a region needs the convert path and follows live
   moves without touching the capture.

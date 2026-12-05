@@ -112,6 +112,9 @@ pub fn run(options: &Options) -> Result<(), Error> {
     if let Some((code, rounds)) = options.fail_hardware {
         sys::mf::fail_hardware(code, rounds);
     }
+    if let Some((code, count)) = options.fail_dxgi {
+        sys::dupl::fail_duplication(code, count);
+    }
     let adapters = report::build();
     // Runs measure a lit screen: the display going to sleep mid-run changes what they measure.
     let _awake = sys::com::DisplayAwake::acquire();

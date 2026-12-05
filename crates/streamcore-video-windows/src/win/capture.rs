@@ -35,8 +35,8 @@
 //!   starts with the next one.
 //! - A region of a window is not offered: `CaptureTarget::Region` names a display.
 //!
-//! **A display that WGC cannot capture** moves to the next method
-//! ([`crate::capture_fallback`]), captured on a thread of its own ([`super::fallback`]):
+//! **A display that WGC cannot capture** moves to the next method (Desktop Duplication, then
+//! GDI: [`crate::capture_fallback`]), captured on a thread of its own ([`super::fallback`]):
 //!
 //! - WGC is not supported (`GraphicsCaptureSession::IsSupported` is false), or the display's
 //!   capture item cannot be made: `open` succeeds and `start` starts the next method.
@@ -788,6 +788,10 @@ impl WgcCapture {
             id,
             hmonitor: output.hmonitor,
             refresh_ns: refresh_interval_ns(&output),
+            size: (
+                (output.desktop[2] - output.desktop[0]).max(0) as u32,
+                (output.desktop[3] - output.desktop[1]).max(0) as u32,
+            ),
             events: events.clone(),
             gpu: self.gpu.clone(),
             surfaces: self.surfaces.clone(),

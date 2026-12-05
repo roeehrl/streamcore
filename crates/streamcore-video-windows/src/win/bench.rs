@@ -10,8 +10,8 @@
 //! its frame bounds beside the capture item's size, every layout the capture reported when the
 //! window changed size, how many frames were delivered while a size settled or dropped while
 //! the window was minimized, and a closed window ends the run with `source gone: Closed`.
-//! `--capture` and `--fail-wgc` choose a display's capture method or make WGC fail, and the
-//! report says which method the stream used (`capture ...`).
+//! `--capture`, `--fail-wgc` and `--fail-dxgi` choose a display's capture method or make WGC or
+//! Desktop Duplication fail, and the report says which method the stream used (`capture ...`).
 
 use super::capture::{SDR_DESKTOP, WgcCapture};
 use super::convert::{Strip, VpConverter};
@@ -482,9 +482,12 @@ pub fn run(
     };
     // A synthetic window redrawn on every composition is captured at about the refresh rate on
     // a lit screen; far below it the display is asleep (or the session not on the console) and
-    // the run does not measure what it says.
+    // the run does not measure what it says. GDI copies the screen on the CPU, which may well be
+    // the limit, so its rate is reported as it is.
     let fps_captured = recorder.captured_between(measure_from, end_at) as f64 / seconds;
-    if synthetic && options.pace == Pace::Composition {
+    let in_effect = capture.last_in_effect();
+    let on_cpu = in_effect.as_ref().is_some_and(|e| e.method.on_cpu());
+    if synthetic && options.pace == Pace::Composition && !on_cpu {
         let expected = output
             .refresh_hz
             .unwrap_or(60.0)
@@ -544,7 +547,7 @@ pub fn run(
         pool_buffers: buffers,
         min_update_interval_set: min_interval_ns > 0,
         timer,
-        capture: capture.last_in_effect(),
+        capture: in_effect,
         encoder: session.setup.clone().unwrap_or_default(),
         min_inputs_before_output_probe: min_inputs,
         inputs_before_first_output: session.inputs_before_first_output,
