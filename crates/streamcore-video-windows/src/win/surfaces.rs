@@ -1,22 +1,31 @@
 //! The native slot table behind `SurfaceId`s (design doc 3.2), shared by the capture backend, the
-//! converter and the encoder of one device: a capture surface keeps its WGC frame until released
-//! and until the last convert that reads it has completed on the GPU (the converter's contract:
-//! Rust's hold ends when `convert` returns), a converted surface names its pool slot and the fence
-//! value that completes it.
+//! converter and the encoder of one device: a capture surface keeps its WGC frame (or its texture
+//! of a capture thread's pool) until released and until the last convert that reads it has
+//! completed on the GPU (the converter's contract: Rust's hold ends when `convert` returns), a
+//! converted surface names its pool slot and the fence value that completes it.
 
+use super::sys::d3d::Gpu;
 use crate::slots::SlotTable;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use windows::Graphics::Capture::Direct3D11CaptureFrame;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
+/// What keeps a capture surface's texture from being written while Rust or a convert reads it.
+pub enum Hold {
+    /// A WGC frame: WGC cannot reuse its buffer until it is closed.
+    Wgc(Direct3D11CaptureFrame),
+    /// A texture of a capture thread's pool: it goes back to the pool when the entry is dropped.
+    Pool(Arc<TexturePool>),
+}
+
 pub enum Entry {
-    /// A WGC frame, held (so WGC cannot reuse its buffer) until `release` and until the
-    /// converter's fence reaches `read_until` (0: no convert has read it). `content` is the
-    /// image's size within the texture: smaller when the source shrank and the pool still has
-    /// the old size, so only the top-left part of the texture holds the image.
+    /// A captured image, held (see [`Hold`]) until `release` and until the converter's fence
+    /// reaches `read_until` (0: no convert has read it). `content` is the image's size within
+    /// the texture: smaller when the source shrank and the pool still has the old size, so only
+    /// the top-left part of the texture holds the image.
     Capture {
         texture: ID3D11Texture2D,
-        frame: Direct3D11CaptureFrame,
+        hold: Hold,
         read_until: u64,
         content: (u32, u32),
     },
@@ -123,9 +132,65 @@ impl Surfaces {
 
 impl Drop for Entry {
     fn drop(&mut self) {
-        if let Entry::Capture { frame, .. } = self {
+        match self {
             // Hand the buffer back to the frame pool now rather than at the last COM release.
-            let _ = frame.Close();
+            Entry::Capture {
+                hold: Hold::Wgc(frame),
+                ..
+            } => {
+                let _ = frame.Close();
+            }
+            Entry::Capture {
+                hold: Hold::Pool(pool),
+                texture,
+                ..
+            } => pool.give(texture.clone()),
+            Entry::Converted { .. } => {}
         }
+    }
+}
+
+/// The most textures a [`TexturePool`] makes: the latest slot, the permits in flight, one being
+/// written and more to spare than a stream ever holds.
+const MAX_POOL_TEXTURES: usize = 8;
+
+/// BGRA textures of one size that a capture thread writes its frames into, each reused once the
+/// surface that holds it is dropped (released, and read by every convert recorded for it).
+pub struct TexturePool {
+    pub size: (u32, u32),
+    free: Mutex<Vec<ID3D11Texture2D>>,
+    made: Mutex<usize>,
+}
+
+impl TexturePool {
+    pub fn new(size: (u32, u32)) -> Arc<Self> {
+        Arc::new(Self {
+            size,
+            free: Mutex::default(),
+            made: Mutex::new(0),
+        })
+    }
+
+    /// A texture no surface holds, made on `gpu` if none is free; `None` when every texture the
+    /// pool may make is held, or one cannot be made.
+    pub fn take(&self, gpu: &Gpu) -> Option<ID3D11Texture2D> {
+        if let Some(t) = self.free.lock().unwrap_or_else(|p| p.into_inner()).pop() {
+            return Some(t);
+        }
+        let mut made = self.made.lock().unwrap_or_else(|p| p.into_inner());
+        if *made >= MAX_POOL_TEXTURES {
+            return None;
+        }
+        let texture = gpu.create_bgra(self.size.0, self.size.1).ok()?;
+        *made += 1;
+        Some(texture)
+    }
+
+    /// Puts back a texture taken and not delivered (or released with its surface).
+    pub fn give(&self, texture: ID3D11Texture2D) {
+        self.free
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(texture);
     }
 }

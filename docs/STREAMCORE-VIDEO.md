@@ -692,6 +692,24 @@ Desktop Duplication or GDI (on their own thread) when WGC shows nothing, and dua
   pixels in either orientation, at most 30 fps: 1280x720 at 60 is above it), which a host
   plans within; LTR, temporal layers and intra refresh stay `Unsupported`, and low-latency rate
   control is `Confirmed` only once a session has read it back.
+- **Capture fallback (as shipped).** A display is captured with WGC first, and with DXGI
+  Desktop Duplication, on a thread of its own, when WGC is not supported, its capture item or
+  session cannot be made or started, or it delivers no frame within 2 s of starting (WGC
+  delivers a display's picture at once, so silence means none will come). A lost device is
+  `DeviceLost`, never another method. Where WGC delivered nothing or failed for a reason that
+  passes, it is tried again after 15 s, then at doubling intervals up to 4 min, while the
+  fallback keeps the picture coming, and takes the display back with its first frame (the
+  thread is stopped after any frame it is delivering, so none follows WGC's). Duplication works
+  on the adapter that drives the output only, and gives a rotated display's image unrotated, so
+  those displays have no fallback (one turned while it runs keeps its last picture until it is
+  upright again). The thread is started without waiting for it and answers the start itself.
+  The thread copies each frame into a pool texture of the stream's device and delivers it from
+  there (convert and submit run on it), waits out the stream's minimum interval between
+  frames, draws the pointer when the capture shows it (duplication reports it apart from the
+  image), and makes a new duplication after `DXGI_ERROR_ACCESS_LOST`, keeping the last picture
+  while the secure desktop is up. Which method a capture uses, and why it passed the others
+  over, is typed (`CaptureInEffect`, `CaptureSkip`) so a host can say so; the rules are
+  `capture_fallback`, pure functions with unit tests. A window has WGC only.
 - **Adapter policy (as shipped).** Per output: its own adapter if that has a hardware H.264
   MFT; else a discrete adapter that has one, else any other adapter that has one (WGC then
   captures on the encoder's adapter and DWM copies across); else `Software`, which names the

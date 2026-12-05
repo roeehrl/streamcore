@@ -8,6 +8,7 @@ pub mod convert;
 #[cfg(feature = "bench")]
 pub mod diag;
 pub mod encoder;
+pub mod fallback;
 pub mod probe;
 pub mod queue;
 #[cfg(feature = "bench")]
