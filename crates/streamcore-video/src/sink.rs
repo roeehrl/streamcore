@@ -26,10 +26,11 @@
 //! enqueues inside `push`, on the executor, with no hop at all.
 //!
 //! Locks: the sink lock is taken before any `streamcore-transport` lock, never
-//! the reverse (enqueue runs inside the sink lock). A transport that completes
-//! or drops a ticket on the thread that enqueues it (inside the sink lock) has
-//! the completion deferred until the lock holder finishes, never re-entered.
-//! `revoke` and `state` are leaf calls.
+//! the reverse (enqueue and the rate inputs run inside the sink lock). The
+//! published state has a leaf lock of its own, written inside the sink lock too.
+//! A transport that completes or drops a ticket on the thread that enqueues it
+//! (inside the sink lock) has the completion deferred until the lock holder
+//! finishes, never re-entered. `revoke` and `state` are leaf calls.
 
 use crate::executor::{Clock, Event, Shared, lock};
 use crate::types::{FrameExtension, RecoveryStep, StreamPlan};
@@ -119,7 +120,8 @@ pub trait SinkTransport: Send + Sync {
     fn frames_v4(&self) -> bool;
     /// The transport runs the bulk token bucket.
     fn bulk_bucket_enabled(&self) -> bool;
-    /// Rate inputs in bits per second; a zero capacity removes them.
+    /// Rate inputs in bits per second; a zero capacity removes them. A leaf
+    /// call inside the sink lock: it completes no ticket.
     fn set_bulk_rate_inputs(&self, capacity_bps: u64, video_bps: u64);
     /// The transport's monotonic clock in microseconds (the clock of
     /// `capture_us`, H5 and H6 on the wire).
@@ -983,11 +985,12 @@ impl Inner {
     }
 
     /// Runs `f` under the core lock, then applies the completions this thread
-    /// deferred meanwhile, publishes the snapshot, and returns the events.
+    /// deferred meanwhile, publishes the snapshot and the bulk bucket's rates,
+    /// and returns the events.
     fn with_core(&self, f: impl FnOnce(&mut Core)) -> Vec<SinkEvent> {
         let nested = IN_SINK.with(|flag| flag.replace(true));
         debug_assert!(!nested, "sink lock re-entered");
-        let (events, snapshot, rates) = {
+        let events = {
             let mut core = lock(&self.core);
             f(&mut core);
             loop {
@@ -1018,14 +1021,16 @@ impl Inner {
                     .min(),
             };
             core.stats.unsent_max = core.stats.unsent_max.max(snapshot.unsent);
-            let rates = self.rates(&mut core, now);
-            (std::mem::take(&mut core.events), snapshot, rates)
+            // Both leave under the core lock. After it, another thread's newer
+            // state could go first and be replaced by this one, and with nothing
+            // left in flight no completion would ever correct it.
+            *lock(&self.snapshot) = snapshot;
+            if let Some((capacity, video)) = self.rates(&mut core, now) {
+                self.transport().set_bulk_rate_inputs(capacity, video);
+            }
+            std::mem::take(&mut core.events)
         };
         IN_SINK.with(|flag| flag.set(nested));
-        *lock(&self.snapshot) = snapshot;
-        if let Some((capacity, video)) = rates {
-            self.transport().set_bulk_rate_inputs(capacity, video);
-        }
         events
     }
 
@@ -1368,6 +1373,10 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::MonotonicClock;
+    use std::sync::Condvar;
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
     use streamcore_media::binary::Frame;
     use streamcore_media::media::{ExtendedVideoPacket, FrameVersion};
 
@@ -1497,5 +1506,165 @@ mod tests {
         assert_eq!(timing.h1_minus_h0_us, i32::MIN + 1);
         assert_eq!(timing.h3_us, i32::MIN + 1);
         assert_eq!(timing.h4_us, 0);
+    }
+
+    /// Keeps every ticket, and holds back the first rate inputs until the
+    /// zero that ends them arrives, or for `HOLD` if it does not.
+    #[derive(Default)]
+    struct SlowOut {
+        tickets: Mutex<Vec<SendTicket>>,
+        rates: Mutex<Vec<(u64, u64)>>,
+        ended: Condvar,
+        rates_begun: AtomicBool,
+    }
+
+    /// Long enough for a thread that is not held up to overtake, on a busy
+    /// host too. Too short only hides the fault; it fails nothing.
+    const HOLD: Duration = Duration::from_millis(300);
+    /// A step that has not happened by then never will.
+    const STUCK: Duration = Duration::from_secs(20);
+
+    impl SinkTransport for SlowOut {
+        fn frames_v4(&self) -> bool {
+            false
+        }
+        fn bulk_bucket_enabled(&self) -> bool {
+            true
+        }
+        fn set_bulk_rate_inputs(&self, capacity_bps: u64, video_bps: u64) {
+            let mut rates = lock(&self.rates);
+            if capacity_bps != 0 {
+                self.rates_begun.store(true, Ordering::SeqCst);
+                rates = self
+                    .ended
+                    .wait_timeout_while(rates, HOLD, |rates| rates.is_empty())
+                    .unwrap()
+                    .0;
+            }
+            rates.push((capacity_bps, video_bps));
+            self.ended.notify_all();
+        }
+        fn now_us(&self) -> u64 {
+            1
+        }
+        fn enqueue(&self, _: Vec<u8>, ticket: SendTicket) -> Result<(), SendTicket> {
+            lock(&self.tickets).push(ticket);
+            Ok(())
+        }
+    }
+
+    fn slow_sink(bulk_bucket: bool) -> (Arc<SlowOut>, Arc<VideoSink>) {
+        let out = Arc::new(SlowOut::default());
+        let policy = SinkPolicy {
+            bulk_bucket,
+            ..SinkPolicy::default()
+        };
+        let output = VideoOutput::with_transport(out.clone(), policy, Some(100_000_000));
+        let color = crate::ColorTags {
+            primaries: crate::ColorPrimaries::Bt709,
+            transfer: crate::TransferFunction::Srgb,
+            matrix: crate::YCbCrMatrix::Bt709,
+            full_range: false,
+        };
+        let plan = StreamPlan {
+            mode: crate::StreamMode::Control,
+            codec: crate::Codec::H264,
+            encode_width: 64,
+            encode_height: 64,
+            fps: 60,
+            bitrate_bps: 2_000_000,
+            convert: crate::ConvertPath::Identity,
+            encoder_input: crate::PixelFormat::Nv12,
+            encoder: "fake".into(),
+            color_out: color,
+            color_mapping: crate::ColorMapping {
+                allow_p3: true,
+                srgb_transfer_as_bt709: false,
+            },
+            extensions: vec![],
+            permit_target: 1,
+            recovery: vec![RecoveryStep::Idr],
+            on_source_gone: crate::OnSourceGone::Fail,
+            medium_cap_bps: None,
+            adapter_luid: None,
+            refresh_interval_ns: None,
+            pacing: Default::default(),
+        };
+        let sink = VideoSink::new(&output, Arc::new(MonotonicClock::default()), 1, &plan);
+        (out, Arc::new(sink))
+    }
+
+    /// Pushes one frame on a thread of its own, which `join` waits for.
+    fn push_frame(sink: &Arc<VideoSink>) -> JoinHandle<()> {
+        let sink = sink.clone();
+        std::thread::spawn(move || {
+            sink.push(SinkUnit {
+                encoder: 1,
+                generation: 1,
+                sequence: 1,
+                keyframe: true,
+                refresh: false,
+                discardable: false,
+                messages: vec![vec![0; 8]],
+            });
+        })
+    }
+
+    fn wait_for(what: &str, done: impl Fn() -> bool) {
+        let since = Instant::now();
+        while !done() {
+            assert!(since.elapsed() < STUCK, "{what} never happened");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A deadlock fails the test instead of hanging it.
+    fn join(what: &str, thread: JoinHandle<()>) {
+        wait_for(what, || thread.is_finished());
+        thread.join().unwrap();
+    }
+
+    /// Else a frame written at once is counted out first and back in by the
+    /// older state, and the gate never opens again.
+    #[test]
+    fn nothing_changes_the_sink_while_an_older_state_is_unpublished() {
+        let (out, sink) = slow_sink(false);
+        // Whoever reads the state holds up its publication.
+        let reading = lock(&sink.inner.snapshot);
+        let push = push_frame(&sink);
+        wait_for("the enqueue", || !lock(&out.tickets).is_empty());
+        let since = Instant::now();
+        while since.elapsed() < HOLD {
+            // The frame is in transit once the push is done with the core.
+            let core = sink.inner.core.try_lock();
+            assert!(
+                core.map_or(true, |core| core.transit.is_empty()),
+                "a completion can overtake the state that counts its frame"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(reading);
+        join("the push", push);
+        assert_eq!(sink.state().unsent_frames, 1);
+        let ticket = lock(&out.tickets).remove(0);
+        ticket.written(None);
+        assert_eq!(sink.state().unsent_frames, 0);
+        assert!(sink.admits());
+    }
+
+    #[test]
+    fn a_revoked_sink_leaves_no_rate_inputs_behind() {
+        let (out, sink) = slow_sink(true);
+        let push = push_frame(&sink);
+        wait_for("the first rate inputs", || {
+            out.rates_begun.load(Ordering::SeqCst)
+        });
+        let revoked = sink.clone();
+        let revoke = std::thread::spawn(move || revoked.revoke());
+        join("the push", push);
+        join("the revoke", revoke);
+        let rates = lock(&out.rates).clone();
+        assert_eq!(rates.len(), 2, "{rates:?}");
+        assert_eq!(rates[1], (0, 0), "older inputs arrived last: {rates:?}");
     }
 }
