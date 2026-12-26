@@ -138,6 +138,8 @@ released before any native call, and none waits on an executor:
 never the reverse: nothing in the transport calls into the sink while holding one of its locks. A
 ticket completed or dropped on the thread that enqueued it (a refusal, a runtime that cannot
 start the waiting task) is deferred until the sink lock's holder finishes, never re-entered.
+The published `SinkState` and the bulk bucket's rate inputs leave under the sink lock too, so an
+older value never replaces a newer one.
 Transport completions run on `streamcore-network` without a transport lock held, take the sink
 lock, and post to the executor after releasing it.
 
